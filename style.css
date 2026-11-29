@@ -108,3 +108,16 @@ body:has(#top-settings-holder .drawer-content.openDrawer) #sp_badge { display: n
 .sp-f-config { background: #4a7bb7; }
 .sp-f-empty, .sp-f-hang { background: #8a5a2b; }
 .sp-f-broken { background: #b03a6e; }
+
+/* per-message rating button (next to the pencil) */
+.mes[is_user="true"] .sp_mes_rate,
+.mes[is_system="true"] .sp_mes_rate,
+body.sp-mes-rate-off .sp_mes_rate,
+#message_template .sp_mes_rate { display: none; }
+.sp_mes_rate.sp-rated::before { content: attr(data-emoji); font-family: inherit; font-weight: normal; }
+.sp_mes_rate.sp-rated { opacity: 1; filter: none; }
+.sp-mes-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 6px 0 2px; padding: 6px 8px; border-radius: 10px; background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.25)); border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.15)); font-size: 0.9em; }
+.sp-mes-q { opacity: 0.8; margin-right: 2px; white-space: nowrap; }
+.sp-mes-bar .menu_button { margin: 0; padding: 3px 9px; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; width: auto; border-left: 3px solid var(--sp-rc, transparent); }
+.sp-mes-bar .sp-on { outline: 2px solid var(--sp-rc, currentColor); }
+.sp-mes-bar .sp-mes-x { border-left: none; opacity: 0.7; }

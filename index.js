@@ -24,8 +24,10 @@ const SELF_FOLDER = (() => {
 
 const defaultSettings = Object.freeze({
     enabled: true,
+    autoAsk: false,
     ratingIntervalMin: 45,
     ratingMinGens: 1,
+    mesButton: true,
     hangSeconds: 20,
     autoBroken: true,
     pingIntervalMin: 5,
@@ -582,7 +584,7 @@ function onGenStarted(type, _params, dryRun) {
     if (dryRun || SKIP_TYPES.has(type) || !getSettings().enabled) return;
     // A previous generation that never reported its end gets closed here
     if (pending) finalize();
-    pending = { t: Date.now(), t0: performance.now(), key: connKey(), type, ttft: null, got: false, empty: false, text: '', error: false, errText: '', apiError: false, stopped: false, stoppedAt: null };
+    pending = { t: Date.now(), t0: performance.now(), key: connKey(), type, ttft: null, got: false, empty: false, text: '', mesDate: null, error: false, errText: '', apiError: false, stopped: false, stoppedAt: null };
 }
 
 function onToken() {
@@ -596,6 +598,8 @@ function onMessageReceived(id) {
     pending.got = true;
     pending.text = text;
     pending.empty = !text.trim();
+    // send_date identifies this reply (and this swipe) later, when the user rates the message
+    pending.mesDate = msg?.send_date ?? null;
 }
 
 function onStopped() {
@@ -643,6 +647,7 @@ function finalize() {
         err: p.errText ? p.errText.slice(0, 160) : undefined,
         ms: Math.round(p.end - p.t0), ttft: p.ttft != null ? Math.round(p.ttft) : null,
     };
+    if (p.mesDate != null) rec.mesDate = String(p.mesDate);
     if (cls === 'ok' && !stopped) {
         rec.len = p.text.replace(/\s+/g, ' ').trim().length;
         const typical = median(data.gens.filter(g => keyMatch(g.key, p.key) && g.len).slice(-30).map(g => g.len));
@@ -871,15 +876,27 @@ function lastGenFor(key) {
     return data.gens.filter(g => g.key === key && !g.stopped).at(-1);
 }
 
-function addRating(input, source = 'manual') {
+/**
+ * Records a rating. With `mesDate` (a chat message's send_date) the rating is about that message:
+ * it is tied to the generation that produced it and stored at that generation's time, and rating the
+ * same message again replaces the earlier rating. Without it, it is about the latest reply.
+ */
+function addRating(input, source = 'manual', mesDate = null) {
     const cat = parseRating(input);
     if (!cat) return null;
-    const key = connKey();
     const now = Date.now();
-    const last = lastGenFor(key);
-    // Tie the rating to the reply it is about, if that reply was recent
-    const genT = last && now - last.t < 2 * HOUR ? last.t : undefined;
-    data.ratings.push({ t: now, key, cat, genT, source });
+    let gen = null;
+    if (mesDate != null) {
+        gen = data.gens.filter(g => g.mesDate === String(mesDate)).at(-1) || null;
+        data.ratings = data.ratings.filter(r => r.mesDate !== String(mesDate));
+    } else {
+        const last = lastGenFor(connKey());
+        // Tie the rating to the reply it is about, if that reply was recent
+        if (last && now - last.t < 2 * HOUR) gen = last;
+    }
+    const rec = { t: gen ? gen.t : now, key: gen ? gen.key : connKey(), cat, genT: gen?.t, source };
+    if (mesDate != null) rec.mesDate = String(mesDate);
+    data.ratings.push(rec);
     data.lastPromptAt = now;
     saveData();
     refreshBadge();
@@ -923,16 +940,91 @@ function closeRatingToast(delay = 0) {
     }, delay);
 }
 
-/** Asks right after a reply arrived (so the question is about that reply), at most once per interval. */
+/** Optional (off by default): asks right after a reply arrived, at most once per interval. */
 function maybePrompt() {
     const s = getSettings();
-    if (!s.enabled || !s.ratingIntervalMin || ratingToast) return;
+    if (!s.enabled || !s.autoAsk || !s.ratingIntervalMin || ratingToast) return;
     if (document.visibilityState !== 'visible') return;
     const now = Date.now();
     if (now - data.lastPromptAt < s.ratingIntervalMin * MIN) return;
     const gensSince = data.gens.filter(g => g.t > data.lastPromptAt && !g.stopped).length;
     if (gensSince < Math.max(1, s.ratingMinGens)) return;
     showRatingPrompt();
+}
+
+// ---------------------------------------------------------------- per-message rating button
+
+const MES_RATE = ['broken', 'dull', 'good']; // on a message the reply arrived, so "no reply" is not offered here
+
+function mesButtonHtml() {
+    return '<div title="이 답장 평가 (Server Pulse)" class="mes_button sp_mes_rate fa-solid fa-heart-pulse" data-i18n="[title]Rate this reply"></div>';
+}
+
+/** Puts the button next to the pencil on every message: into the template (new messages) and existing ones. */
+function installMesButtons() {
+    const on = getSettings().enabled && getSettings().mesButton;
+    document.body.classList.toggle('sp-mes-rate-off', !on);
+    const add = (buttons) => {
+        if (!buttons || buttons.querySelector(':scope > .sp_mes_rate')) return;
+        const edit = buttons.querySelector(':scope > .mes_edit');
+        const tmp = document.createElement('div');
+        tmp.innerHTML = mesButtonHtml();
+        buttons.insertBefore(tmp.firstElementChild, edit || null);
+    };
+    add(document.querySelector('#message_template .mes_buttons'));
+    document.querySelectorAll('#chat .mes .mes_buttons').forEach(add);
+    markRatedMessages();
+}
+
+function ratingForMessage(mesId) {
+    const msg = SillyTavern.getContext().chat?.[mesId];
+    if (!msg || msg.send_date == null) return null;
+    return data.ratings.filter(r => r.mesDate === String(msg.send_date)).at(-1) || null;
+}
+
+/** Shows the chosen emoji on messages that already have a rating. */
+function markRatedMessages() {
+    document.querySelectorAll('#chat .mes[mesid]').forEach(mes => {
+        const btn = mes.querySelector('.sp_mes_rate');
+        if (!btn) return;
+        const r = ratingForMessage(Number(mes.getAttribute('mesid')));
+        btn.classList.toggle('sp-rated', !!r);
+        if (r) {
+            btn.dataset.emoji = RATE[r.cat].emoji;
+            btn.title = `${RATE[r.cat].label}(으)로 평가함 · 눌러서 바꾸기`;
+        } else {
+            delete btn.dataset.emoji;
+            btn.title = '이 답장 평가 (Server Pulse)';
+        }
+    });
+}
+
+function closeMesBars(except) {
+    document.querySelectorAll('#chat .sp-mes-bar').forEach(b => { if (b !== except) b.remove(); });
+}
+
+function toggleMesBar(btn) {
+    const mes = btn.closest('.mes');
+    if (!mes) return;
+    const open = mes.querySelector('.sp-mes-bar');
+    closeMesBars();
+    if (open) return;
+    const current = ratingForMessage(Number(mes.getAttribute('mesid')));
+    const bar = document.createElement('div');
+    bar.className = 'sp-mes-bar';
+    bar.innerHTML = `<span class="sp-mes-q">이 답장은?</span>${MES_RATE.map(id => `<button class="menu_button sp-mes-pick sp-r-${id}${current?.cat === id ? ' sp-on' : ''}" data-cat="${id}" title="${esc(RATE[id].desc)}"><span class="sp-r-emoji">${RATE[id].emoji}</span>${esc(RATE[id].label)}</button>`).join('')}<button class="menu_button sp-mes-x" title="닫기">✕</button>`;
+    const anchor = mes.querySelector('.mes_text');
+    (anchor?.parentElement || mes).insertBefore(bar, anchor ? anchor.nextSibling : null);
+}
+
+function onMesBarPick(btn) {
+    const mes = btn.closest('.mes');
+    const msg = SillyTavern.getContext().chat?.[Number(mes?.getAttribute('mesid'))];
+    if (!msg) return;
+    const cat = addRating(btn.dataset.cat, 'message', msg.send_date ?? `t${Date.now()}`);
+    closeMesBars();
+    markRatedMessages();
+    if (cat) toastr.success(`${RATE[cat].emoji} ${esc(RATE[cat].label)}(으)로 기록했어요.`, '', { timeOut: 1500 });
 }
 
 // ---------------------------------------------------------------- UI: badge & dashboard
@@ -1202,11 +1294,15 @@ function createSettingsUI() {
                 <small>배지가 눌리지 않거나 다른 버튼과 겹치면 위치를 바꿔 보세요. 마술봉(확장) 메뉴의 "서버 상태"로도 열 수 있어요.</small>
                 <label class="checkbox_label"><input id="sp_per_conn" type="checkbox" /><span>연결(모델)별로 따로 예측</span></label>
                 <small>Vertex AI 는 리전별, NanoGPT 는 프로바이더별로 따로 기록해요.</small>
-                <label for="sp_rate_int">답장 평가 물어보는 간격(분, 0 = 안 물음)</label>
-                <input id="sp_rate_int" class="text_pole" type="number" min="0" max="1440" step="5" />
-                <small>답장이 온 직후에 "안 옴 / 캐붕·고장 / 노잼 / 좋음" 중 하나를 물어봐요.</small>
-                <label for="sp_rate_min">물어보기 전 최소 생성 횟수</label>
-                <input id="sp_rate_min" class="text_pole" type="number" min="1" max="50" step="1" />
+                <label class="checkbox_label"><input id="sp_mes_btn" type="checkbox" /><span>메시지마다 평가 단추(<i class="fa-solid fa-heart-pulse"></i>) 표시</span></label>
+                <small>AI 메시지의 연필 옆 단추를 누르면 그 답장을 💥 캐붕·고장 / 😐 노잼 / 😊 좋음 으로 평가해요. 같은 답장을 다시 누르면 평가가 바뀌어요. "안 옴"은 배지를 눌러 대시보드에서 남겨요.</small>
+                <label class="checkbox_label"><input id="sp_auto_ask" type="checkbox" /><span>답장이 오면 평가 창 자동으로 띄우기</span></label>
+                <div id="sp_auto_ask_opts">
+                    <label for="sp_rate_int">자동 평가 창 간격(분)</label>
+                    <input id="sp_rate_int" class="text_pole" type="number" min="5" max="1440" step="5" />
+                    <label for="sp_rate_min">물어보기 전 최소 생성 횟수</label>
+                    <input id="sp_rate_min" class="text_pole" type="number" min="1" max="50" step="1" />
+                </div>
                 <label for="sp_hang">무한 대기로 칠 시간(초)</label>
                 <input id="sp_hang" class="text_pole" type="number" min="5" max="600" step="5" />
                 <small>아무 글자도 안 온 채로 이만큼 기다리다 멈추면 "답장 안 옴"으로 기록해요.</small>
@@ -1260,14 +1356,18 @@ function createSettingsUI() {
             saveSettingsDebounced();
         });
     };
-    bindCheck('sp_enabled', 'enabled', refreshBadge);
+    bindCheck('sp_enabled', 'enabled', () => { refreshBadge(); installMesButtons(); });
     bindCheck('sp_badge_toggle', 'showBadge', refreshBadge);
     bindCheck('sp_per_conn', 'perConnection', refreshBadge);
     bindCheck('sp_auto_broken', 'autoBroken', refreshBadge);
     $('sp_badge_pos').value = s.badgePos || 'top-right';
     $('sp_badge_pos').addEventListener('change', () => { s.badgePos = $('sp_badge_pos').value; saveSettingsDebounced(); refreshBadge(); });
     bindCheck('sp_ping_st', 'pingSillyTavern');
-    bindNum('sp_rate_int', 'ratingIntervalMin', 0, 1440);
+    const syncAsk = () => { $('sp_auto_ask_opts').style.display = s.autoAsk ? '' : 'none'; };
+    bindCheck('sp_auto_ask', 'autoAsk', syncAsk);
+    syncAsk();
+    bindCheck('sp_mes_btn', 'mesButton', installMesButtons);
+    bindNum('sp_rate_int', 'ratingIntervalMin', 5, 1440);
     bindNum('sp_rate_min', 'ratingMinGens', 1, 50);
     bindNum('sp_hang', 'hangSeconds', 5, 600);
     bindNum('sp_ping_int', 'pingIntervalMin', 0, 120);
@@ -1421,12 +1521,17 @@ if (globalThis.SillyTavern?.getContext) {
             registerCommands();
             addWandMenuItem();
             watchToasts();
+            installMesButtons();
 
             eventSource.on(event_types.GENERATION_STARTED, onGenStarted);
             eventSource.on(event_types.STREAM_TOKEN_RECEIVED, onToken);
             eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
             eventSource.on(event_types.GENERATION_STOPPED, onStopped);
             eventSource.on(event_types.GENERATION_ENDED, onGenEnded);
+            // Messages rendered before this extension loaded, chat switches and swipes: keep buttons and marks right
+            for (const ev of [event_types.CHAT_CHANGED, event_types.CHARACTER_MESSAGE_RENDERED, event_types.MESSAGE_SWIPED, event_types.MESSAGE_UPDATED, event_types.MESSAGE_DELETED, event_types.MORE_MESSAGES_LOADED]) {
+                if (ev) eventSource.on(ev, () => setTimeout(installMesButtons, 50));
+            }
             for (const ev of [event_types.MAIN_API_CHANGED, event_types.CHATCOMPLETION_MODEL_CHANGED, event_types.CHATCOMPLETION_SOURCE_CHANGED, event_types.CONNECTION_PROFILE_LOADED, event_types.SETTINGS_UPDATED]) {
                 if (ev) eventSource.on(ev, () => setTimeout(refreshBadge, 200));
             }
@@ -1437,8 +1542,24 @@ if (globalThis.SillyTavern?.getContext) {
                 });
             }
 
-            // Rating buttons live in toasts and popups: one delegated handler
+            // Rating buttons live in messages, toasts and popups: one delegated handler
             document.addEventListener('click', (e) => {
+                const el = e.target instanceof Element ? e.target : null;
+                if (el?.closest('.sp_mes_rate')) {
+                    e.stopPropagation();
+                    toggleMesBar(el.closest('.sp_mes_rate'));
+                    return;
+                }
+                if (el?.closest('.sp-mes-pick')) {
+                    e.stopPropagation();
+                    onMesBarPick(el.closest('.sp-mes-pick'));
+                    return;
+                }
+                if (el?.closest('.sp-mes-x')) {
+                    e.stopPropagation();
+                    closeMesBars();
+                    return;
+                }
                 if (e.target instanceof Element && e.target.closest('.sp-probe-btn')) {
                     runProbe({ manual: true });
                     return;
