@@ -43,6 +43,14 @@ const defaultSettings = Object.freeze({
     badgePos: 'top-right',
     perConnection: true,
     halfLifeDays: 21,
+    // 1.5.1: public status from outside (NanoGPT provider success rates, Google Cloud incidents)
+    extStatus: true,
+    extIntervalMin: 15,
+    extUseProxy: false,
+    // 1.5.1: after a NanoGPT 429, ask this SillyTavern server whether the subscription limit ran out
+    nanoLimitCheck: true,
+    // 1.5.2: relays (DreamLand on Cloudflare / Vercel / Supabase, cfset): check the relay's own /health with the pings
+    relayHealth: true,
 });
 
 // ---------------------------------------------------------------- settings & data
@@ -60,15 +68,34 @@ function getSettings() {
     return extensionSettings[MODULE];
 }
 
-let data = { gens: [], pings: [], ratings: [], probes: [], lastPromptAt: 0, lastPingAt: 0, lastProbeAt: 0 };
+let data = emptyData();
+
+function emptyData() {
+    return { gens: [], pings: [], ratings: [], probes: [], ext: emptyExt(), relays: {}, lastPromptAt: 0, lastPingAt: 0, lastProbeAt: 0 };
+}
+
+function emptyExt() {
+    return { nano: {}, google: null, lastAt: 0 };
+}
+
+/** 1.5.1 added `ext` (public status). Older stores have none; keep everything else as it is. Exported for testing. */
+export function migrateData(d) {
+    if (!Array.isArray(d.probes)) d.probes = [];
+    if (!d.ext || typeof d.ext !== 'object') d.ext = emptyExt();
+    if (!d.ext.nano || typeof d.ext.nano !== 'object') d.ext.nano = {};
+    if (!Number.isFinite(d.ext.lastAt)) d.ext.lastAt = 0;
+    // 1.5.2: what each relay's /health said last
+    if (!d.relays || typeof d.relays !== 'object' || Array.isArray(d.relays)) d.relays = {};
+    migrateRatings(d.ratings);
+    return d;
+}
 let saveTimer = null;
 
 async function loadData() {
     try {
         const stored = await SillyTavern.libs.localforage.getItem(STORE_KEY);
         if (stored && typeof stored === 'object') data = { ...data, ...stored };
-        if (!Array.isArray(data.probes)) data.probes = [];
-        migrateRatings(data.ratings);
+        migrateData(data);
     } catch (err) {
         console.warn(LOG, 'load failed', err);
     }
@@ -80,6 +107,7 @@ function saveData() {
         for (const k of Object.keys(CAP)) {
             if (data[k].length > CAP[k]) data[k] = data[k].slice(-CAP[k]);
         }
+        trimExt(data.ext, Date.now());
         try {
             await SillyTavern.libs.localforage.setItem(STORE_KEY, data);
         } catch (err) {
@@ -109,6 +137,16 @@ function fmtMs(ms) {
     return ms >= 1000 ? `${(ms / 1000).toFixed(1)}초` : `${Math.round(ms)}ms`;
 }
 
+/** "45분", "1시간 40분", "2일 3시간". */
+export function fmtMin(min) {
+    if (!Number.isFinite(min)) return '-';
+    const m = Math.max(1, Math.round(min));
+    if (m < 60) return `${m}분`;
+    if (m < 48 * 60) return `${Math.floor(m / 60)}시간${m % 60 ? ` ${m % 60}분` : ''}`;
+    const h = Math.round(m / 60);
+    return `${Math.floor(h / 24)}일${h % 24 ? ` ${h % 24}시간` : ''}`;
+}
+
 /**
  * Connection key: source/model, plus what changes capacity on the same model:
  * Vertex AI region (global, us-central1 ...) and NanoGPT provider (each provider serves the model differently).
@@ -120,6 +158,10 @@ export function makeConnKey({ mainApi, cc = {}, model = '', tcType = '', tcHost 
         let suffix = '';
         if (src === 'vertexai') suffix = cc.vertexai_region || '';
         if (src === 'nanogpt') suffix = cc.nanogpt_provider || '';
+        // 1.5.2: a custom endpoint is told apart by its address (a known relay by name and starting region, others by host);
+        // any other source sent through a known relay (reverse proxy) gets the relay's tag
+        if (src === 'custom') suffix = endpointTag(cc.custom_url);
+        else if (!suffix && cc.reverse_proxy) suffix = relayOf(cc.reverse_proxy)?.tag || '';
         return `${src}/${model}${suffix ? `@${suffix}` : ''}`;
     }
     if (mainApi === 'textgenerationwebui') return `${tcType || 'tc'}/${tcHost}`;
@@ -146,12 +188,160 @@ function connKey() {
     return String(c.mainApi || 'unknown');
 }
 
-function prettyKey(key) {
+/** The current connection's relay, if it goes through one (custom address, or another source's reverse proxy). */
+function currentRelay() {
+    const c = SillyTavern.getContext();
+    if (c.mainApi !== 'openai') return null;
+    const cc = c.chatCompletionSettings || {};
+    if (cc.chat_completion_source === 'custom') return relayOf(cc.custom_url);
+    return cc.reverse_proxy ? relayOf(cc.reverse_proxy) : null;
+}
+
+export function prettyKey(key) {
     const [base, suffix] = String(key).split('@');
     const [src, ...rest] = base.split('/');
-    const name = { vertexai: 'Vertex AI', nanogpt: 'NanoGPT', makersuite: 'Google AI Studio', openrouter: 'OpenRouter' }[src] || src;
+    const name = { vertexai: 'Vertex AI', nanogpt: 'NanoGPT', makersuite: 'Google AI Studio', openrouter: 'OpenRouter', custom: '커스텀' }[src] || src;
+    const relay = relayOfKey(key);
+    if (relay) return `${name} ${rest.join('/')} · ${RELAY_KIND_LABEL[relay.kind]} ${relay.name}${relay.region ? ` · ${regionLabel(relay.kind, relay.region)}부터` : ''}`;
     const extra = suffix ? (src === 'nanogpt' ? ` · 프로바이더 ${suffix}` : ` · ${suffix}`) : (src === 'nanogpt' ? ' · 자동 라우팅' : '');
     return `${name} ${rest.join('/')}${extra}`;
+}
+
+// ---------------------------------------------------------------- relays (1.5.2)
+
+/**
+ * Relays that take an OpenAI-style request and send it on to Google from somewhere else, retrying other keys and
+ * regions when Google says 429 (DreamLand relay/cloudflare, relay/vercel, relay/supabase; cfset). SillyTavern's
+ * server does not pass the relay's response headers (X-Relay-Region, x-proxy-hop) to the browser, so which region
+ * answered is not visible here: the key holds the relay and the region it STARTS from (a region word in the address).
+ */
+/** Cloudflare location hints DreamLand's worker accepts (relay/cloudflare/src/worker.js). */
+export const CF_REGIONS = { enam: '미국 동부', wnam: '미국 서부', weur: '서유럽', eeur: '동유럽', sam: '남미', oc: '오세아니아', apac: '아시아', 'apac-ne': '동북아시아', 'apac-se': '동남아시아', afr: '아프리카', me: '중동' };
+/** Vercel regions DreamLand's Vercel relay opens (relay/vercel/vercel.json). */
+export const VERCEL_REGIONS = { iad1: '미국 동부(워싱턴)', pdx1: '미국 서부(포틀랜드)', cle1: '미국 동부(클리블랜드)', sfo1: '미국 서부(샌프란시스코)', fra1: '독일(프랑크푸르트)', lhr1: '영국(런던)' };
+const SB_REGION_RE = /^[a-z]{2}-[a-z]+-\d$/;
+const RELAY_KIND_LABEL = { cf: 'Cloudflare 중계', vercel: 'Vercel 중계', supabase: 'Supabase 중계' };
+
+const safeLabel = s => String(s || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 48);
+
+export function regionLabel(kind, region) {
+    if (!region) return '';
+    if (kind === 'cf') return CF_REGIONS[region] || region;
+    if (kind === 'vercel') return VERCEL_REGIONS[region] || region;
+    return region;
+}
+
+/**
+ * A relay address -> { kind, name, region, tag, base, origin, healthUrl }, or null when it is not a known relay host.
+ * Only the host and a region word at its place in the path are read. The rest of the path is never kept:
+ * it can hold the relay password (https://x.workers.dev/<RELAY_KEY>/v1). Exported for testing.
+ */
+export function relayOf(raw) {
+    let u;
+    try { u = new URL(String(raw || '').trim()); } catch { return null; }
+    if (!/^https?:$/.test(u.protocol)) return null;
+    const host = u.hostname.toLowerCase();
+    const segs = u.pathname.split('/').filter(Boolean).map(s => { try { return decodeURIComponent(s).toLowerCase(); } catch { return ''; } });
+    const name = safeLabel(host.split('.')[0]);
+    let kind = null;
+    let region = '';
+    let healthUrl = '';
+    if (host.endsWith('.workers.dev')) {
+        kind = 'cf';
+        if (Object.hasOwn(CF_REGIONS, segs[0] || '')) region = segs[0];
+        healthUrl = `${u.origin}/health`;
+    } else if (host.endsWith('.vercel.app')) {
+        kind = 'vercel';
+        if (Object.hasOwn(VERCEL_REGIONS, segs[0] || '')) region = segs[0];
+        healthUrl = `${u.origin}/health`;
+    } else if (host.endsWith('.supabase.co') && segs[0] === 'functions' && segs[1] === 'v1' && safeLabel(segs[2])) {
+        kind = 'supabase';
+        if (SB_REGION_RE.test(segs[3] || '')) region = segs[3];
+        healthUrl = `${u.origin}/functions/v1/${safeLabel(segs[2])}/health`;
+    }
+    if (!kind || !name) return null;
+    const base = `${kind}:${name}`;
+    return { kind, name, region, base, tag: region ? `${base}:${region}` : base, origin: u.origin, healthUrl };
+}
+
+/** Key suffix for a custom endpoint: a known relay, else just its host (never the path, never a password). Exported for testing. */
+export function endpointTag(raw) {
+    const r = relayOf(raw);
+    if (r) return r.tag;
+    try { return new URL(String(raw || '').trim()).host.toLowerCase(); } catch { return ''; }
+}
+
+/** "custom/gemini-4-argon@cf:dreamland-relay:weur" -> { kind, name, region, base }, or null. Exported for testing. */
+export function relayOfKey(key) {
+    const k = String(key);
+    const at = k.lastIndexOf('@');
+    if (at < 0) return null;
+    const m = k.slice(at + 1).match(/^(cf|vercel|supabase):([a-z0-9_-]+)(?::([a-z0-9-]+))?$/);
+    return m ? { kind: m[1], name: m[2], region: m[3] || '', base: `${m[1]}:${m[2]}` } : null;
+}
+
+/** Gemini through Vertex: directly, or through a relay (the relays above send Gemini requests to Vertex / AI Studio). */
+function usesGoogle(key) {
+    const k = String(key);
+    return k.startsWith('vertexai/') || (!!relayOfKey(k) && /gemini/i.test(k.split('@')[0]));
+}
+
+/**
+ * What a relay's /health says. DreamLand (all three hosts) answers without a password:
+ * { ok, rev, key, colo, country, regions, googleKeys, studioKeys, unreadable, waitSec?, fallbackModel? }.
+ * Exported for testing.
+ */
+export function parseRelayHealth(json) {
+    if (!json || typeof json !== 'object' || Array.isArray(json)) return null;
+    if (!('googleKeys' in json) && !('rev' in json) && !Array.isArray(json.regions)) return null;
+    const n = v => (Number.isFinite(Number(v)) ? Number(v) : null);
+    return {
+        app: 'dreamland',
+        keyOk: json.key !== false,
+        googleKeys: n(json.googleKeys),
+        studioKeys: n(json.studioKeys),
+        regions: (Array.isArray(json.regions) ? json.regions : []).map(String).filter(r => /^[a-z0-9-]{2,20}$/.test(r)).slice(0, 20),
+        unreadable: Array.isArray(json.unreadable) ? json.unreadable.length : 0,
+        colo: /^[A-Za-z0-9-]{2,12}$/.test(String(json.colo || json.region || '')) ? String(json.colo || json.region) : '',
+        waitSec: n(json.waitSec),
+        fallback: !!json.fallbackModel,
+    };
+}
+
+/**
+ * How hard the relay tried before it gave up, read from its error text. Exported for testing.
+ * cfset: "... (tried=direct/API_a:429,HOP_x/API_b:timeout)"; DreamLand: "60초 동안 7번 돌려 봤지만 모든 키 · 지역이 막혔어요",
+ * "모든 키 · 지역이 429 예요 (Every key in every region returned 429)".
+ */
+export function relayTries(text) {
+    const t = String(text || '');
+    const m = t.match(/tried=([^\s)]+)/);
+    if (m) {
+        const list = m[1].split(',').filter(Boolean);
+        return { tries: list.length, n429: list.filter(x => /:429$/.test(x)).length, hops: new Set(list.map(x => (x.includes('/') ? x.split('/')[0] : 'direct'))).size };
+    }
+    const d = t.match(/(\d+)\s*번 돌려/);
+    if (d) return { rounds: Number(d[1]) };
+    if (/모든 키 ?· ?지역|every key in every region/i.test(t)) return { rounds: 1 };
+    return null;
+}
+
+/**
+ * A relay retries quietly (other keys, other regions, then waits and tries again for up to a minute), so Google's
+ * 429 often shows up only as a reply that took far longer than usual to start. Such a reply counts as a partial
+ * failure. True when it started at least 2.5 times later than this connection's usual and at least 8 seconds later.
+ * Exported for testing.
+ */
+export function maskedRetry(rec, history) {
+    const useTtft = Number.isFinite(rec.ttft);
+    const v = useTtft ? rec.ttft : rec.ms;
+    if (!Number.isFinite(v)) return false;
+    const base = history.filter(g => g !== rec && !g.stopped && !g.masked && outcomeOf(g) === 'ok'
+        && (useTtft ? Number.isFinite(g.ttft) : !Number.isFinite(g.ttft) && Number.isFinite(g.ms)))
+        .map(g => (useTtft ? g.ttft : g.ms));
+    if (base.length < 6) return false;
+    const med = median(base);
+    return v >= med * 2.5 && v - med >= 8000;
 }
 
 // ---------------------------------------------------------------- outcome classification
@@ -163,32 +353,72 @@ function prettyKey(key) {
  * network  could not reach the server
  * empty    the server answered with nothing (Gemini "Candidate text empty", "no candidate" without a block reason)
  * blocked  an explicit safety block: the server worked, this content was refused
+ * limit    MY key or account hit its own daily / monthly limit (NanoGPT per-key limits, Gemini per-day quota):
+ *          a 429 too, but it says nothing about the server and lasts until the limit resets
  * config   key, permission, balance, bad request: a settings problem, not server health
  * other    anything else
+ * NanoGPT error codes (docs.nano-gpt.com error handling) are matched as written, with "_" or spaces.
  */
 export function classifyError(text) {
     const t = String(text || '');
-    if (/insufficient (balance|funds|credits?)|not enough (balance|credits?)|payment required|\b402\b|top ?up|out of credits/i.test(t)) return 'config';
+    if (/insufficient[ _](balance|funds|credits?|quota)|not enough (balance|credits?)|payment[ _]required|\b402\b|top ?up|out of credits|balance[ _]required/i.test(t)) return 'config';
+    // Relay set-up problems (DreamLand, cfset): wrong password, no Google key, a key Google does not accept
+    if (RELAY_CONFIG_RE.test(t)) return 'config';
+    if (LIMIT_RE.test(t)) return 'limit';
+    // A relay that tried every key and region: capacity, whatever status it ends with
+    if (/모든 키 ?· ?지역이 (429|막혔)|every key in every region/i.test(t)) return 'quota';
+    // cfset puts Google's status first: "[upstream 403] ..." (the word "upstream" alone would read as overload)
+    const up = t.match(/\[upstream (\d{3})\]/);
+    if (up) {
+        const code = Number(up[1]);
+        if (code === 429) return 'quota';
+        if (code >= 500 || code === 408) return 'overload';
+        if (code >= 400) return /PROHIBITED_CONTENT|blockReason|\bSAFETY\b/.test(t) ? 'blocked' : 'config';
+    }
     if (/\b429\b|RESOURCE_EXHAUSTED|resource (has been )?exhausted|too many requests|rate.?limit|quota|concurrency limit/i.test(t)) return 'quota';
-    if (/PROHIBITED_CONTENT|blockReason|blocked due to|\bSAFETY\b|RECITATION|BLOCKLIST|SPII|moderation|content (policy|filter)|flagged/i.test(t)) return 'blocked';
-    if (/candidate text empty|returned no candidate|no message generated|empty (response|reply|completion)/i.test(t)) return 'empty';
-    if (/\b(500|502|503|504|520|522|524|529)\b|UNAVAILABLE|overloaded|INTERNAL|internal (server )?error|DEADLINE_EXCEEDED|timed? ?out|bad gateway|service unavailable|try again later|capacity|all (available )?providers|no (available )?providers?|provider (returned|error|failed|unavailable)|upstream|currently unavailable|temporarily unavailable/i.test(t)) return 'overload';
-    if (/failed to fetch|networkerror|network error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|socket hang up|fetch failed|could not get a reply|terminated/i.test(t)) return 'network';
-    if (/\b(400|401|403|404)\b|PERMISSION_DENIED|permission denied|UNAUTHENTICATED|INVALID_ARGUMENT|NOT_FOUND|api key|service account|unauthori[sz]ed|forbidden|billing|not supported|invalid|context (length|size|window)|too long/i.test(t)) return 'config';
+    if (/PROHIBITED_CONTENT|blockReason|blocked due to|\bSAFETY\b|RECITATION|BLOCKLIST|SPII|moderation|content[ _](policy|filter)|flagged/i.test(t)) return 'blocked';
+    if (/candidate text empty|returned no candidate|no message generated|empty[ _](response|reply|completion)/i.test(t)) return 'empty';
+    if (/\b(500|502|503|504|520|522|524|529)\b|UNAVAILABLE|overloaded|INTERNAL|internal (server )?error|server[ _]error|DEADLINE_EXCEEDED|timed? ?out|bad gateway|service[ _]unavailable|try again later|capacity|all[ _](available[ _])?providers|no[ _](available[ _])?providers?|provider[ _](returned|error|failed|unavailable)|all[ _]fallbacks?[ _]failed|no[ _]fallbacks?[ _]available|fallbacks? failed|model[ _]not[ _]available|upstream|currently unavailable|temporarily[ _]unavailable/i.test(t)) return 'overload';
+    if (/failed to fetch|relay could not reach|relay stream error|networkerror|network error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|socket hang up|fetch failed|could not get a reply|terminated/i.test(t)) return 'network';
+    if (/\b(400|401|403|404)\b|PERMISSION_DENIED|permission[ _]denied|UNAUTHENTICATED|INVALID_ARGUMENT|NOT_FOUND|api key|service account|unauthori[sz]ed|forbidden|billing|not supported|invalid|context[ _](length|size|window)|too long|authentication[ _]error|model[ _]not[ _](found|allowed)/i.test(t)) return 'config';
     return 'other';
+}
+
+/** Relay messages that mean "fix the relay's settings" (DreamLand relay/*, cfset). */
+const RELAY_CONFIG_RE = /wrong relay password|RELAY_KEY is not set|No Google key|구글 열쇠가 없|구글 인증에 실패|Durable Object 연결|no valid service account key|is not registered\. available|Only Vertex AI paths|Google token:/i;
+
+/**
+ * My own key/account limits. NanoGPT codes: daily_rpd_limit_exceeded, daily_usd_limit_exceeded,
+ * api_key_rpd_limit, api_key_usd_limit, api_account_monthly_usd_limit, authentication_rate_limited.
+ * Gemini/Vertex per-day quotas name the metric ("...PerDayPerProjectPerModel").
+ */
+const LIMIT_RE = /daily[ _](rpd|usd)[ _]limit|api[ _]key[ _](rpd|usd)[ _]limit|api[ _]account[ _]monthly[ _]usd[ _]limit|authentication[ _]rate[ _]limited|PerDay|per[ _-]day (request|token)?s? ?(limit|quota)|requests? per day|\b(daily|monthly|weekly) (request |usd |spend(ing)? |token |usage )?(limit|quota|cap)\b|(spend(ing)?|budget) limit|(limit|quota) (reached|exceeded) for (this|your) (api )?key|subscription (limit|quota|usage limit)/i;
+
+/** Seconds the server asked us to wait ("Retry-After: 30", "retry after 30 seconds", Gemini "Please retry in 23.5s"). Exported for testing. */
+export function retryAfterSec(text) {
+    const m = String(text || '').match(/retry[- _]?(?:after|in)\b[^0-9]{0,12}(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)?\b/i);
+    if (!m) return null;
+    const n = Number(m[1]);
+    const unit = (m[2] || 's').toLowerCase();
+    const sec = unit.startsWith('ms') || unit.startsWith('milli') ? n / 1000 : unit.startsWith('m') ? n * 60 : n;
+    return Number.isFinite(sec) && sec > 0 && sec < 7 * 24 * 3600 ? Math.round(sec) : null;
 }
 
 export const CLASS_LABEL = {
     ok: '성공', quota: '429 할당량 부족', overload: '서버 과부하(5xx)', network: '연결 끊김',
-    blocked: '안전 필터 차단', config: '설정 오류', empty: '빈 답장', hang: '무한 대기', other: '기타 오류',
+    blocked: '안전 필터 차단', config: '설정 오류', limit: '내 키 한도 초과', empty: '빈 답장', hang: '무한 대기', other: '기타 오류',
+    masked: '중계가 재시도해 늦게 옴',
 };
 
 /**
  * How much an outcome means "no reply came". null = says nothing about the server.
  * Empty replies and endless waits count: from the user's side no reply arrived (Vertex and NanoGPT do this a lot under load).
  * An explicit safety block depends on the content far more than on the time, so it counts only a little.
+ * My own key's limit is not the server's health: left out, shown separately.
  */
-const FAIL_WEIGHT = { ok: 0, blocked: 0.2, quota: 1, overload: 1, network: 1, hang: 1, empty: 0.7, other: 0.6, config: null };
+const FAIL_WEIGHT = { ok: 0, blocked: 0.2, quota: 1, overload: 1, network: 1, hang: 1, empty: 0.7, other: 0.6, config: null, limit: null, masked: 0.3 };
+/** A relay error that says every key and region was tried stands for many failed tries, not one. */
+const RELAY_GIVEUP_WEIGHT = 1.5;
 
 function outcomeOf(rec) {
     if (rec.cls) return rec.cls;
@@ -310,11 +540,15 @@ export function serverEvents(d, key, now) {
     const failedGens = new Set();
     for (const g of d.gens) {
         if (g.stopped || g.t > now || !keyMatch(g.key, key)) continue;
-        const cls = outcomeOf(g);
+        let cls = outcomeOf(g);
+        // 1.5.2: a reply a relay got only after quietly retrying counts as a partial failure
+        if (cls === 'ok' && g.masked) cls = 'masked';
         const fail = FAIL_WEIGHT[cls];
         if (fail == null) continue;
         if (fail > 0) failedGens.add(g.t);
-        raw.push({ t: g.t, fail, cls, src: 'gen' });
+        const ev = { t: g.t, fail, cls, src: 'gen' };
+        if (g.relay && fail >= 1) ev.mult = RELAY_GIVEUP_WEIGHT;
+        raw.push(ev);
     }
     for (const p of d.probes || []) {
         if (p.t > now || !keyMatch(p.key, key)) continue;
@@ -330,7 +564,156 @@ export function serverEvents(d, key, now) {
         raw.push({ t: r.t, fail: 1, cls: 'noreply', src: 'rating' });
     }
     raw.sort((x, y) => x.t - y.t);
-    return burstWeights(raw);
+    burstWeights(raw);
+    for (const e of raw) if (e.mult) e.bw *= e.mult;
+    // Public success rates of everyone using this model/provider (NanoGPT), one weak event per hour
+    for (const e of extEvents(d, key, now)) raw.push(e);
+    return raw.sort((x, y) => x.t - y.t);
+}
+
+// ---------------------------------------------------------------- outside status (prediction side)
+
+/** Weight of one public hour next to one of my own generations. */
+const EXT_HOUR_WEIGHT = 0.5;
+
+/** Stored NanoGPT status for this connection (exact key; old suffix-less keys match the auto-routing entry). */
+function extNanoFor(d, key) {
+    const nano = d.ext?.nano || {};
+    if (nano[key]) return nano[key];
+    const base = String(key).split('@')[0];
+    return String(key).includes('@') ? null : nano[base] || null;
+}
+
+/**
+ * NanoGPT's hourly success rate (all users of this model/provider) as weak "did a reply arrive" events.
+ * Exported for testing.
+ */
+export function extEvents(d, key, now) {
+    const st = extNanoFor(d, key);
+    if (!st?.hours) return [];
+    const out = [];
+    for (const [k, pctOk] of Object.entries(st.hours)) {
+        const t = Number(k) + 30 * MIN;
+        if (!Number.isFinite(t) || t > now || !Number.isFinite(pctOk)) continue;
+        out.push({ t, fail: clamp(1 - pctOk / 100, 0, 1), cls: 'ext', src: 'ext', bw: EXT_HOUR_WEIGHT });
+    }
+    return out;
+}
+
+/** The latest public hour (if it is recent): "how is it going for everyone right now". Exported for testing. */
+export function extNow(d, key, now) {
+    const st = extNanoFor(d, key);
+    if (!st?.hours) return null;
+    let best = null;
+    for (const [k, pctOk] of Object.entries(st.hours)) {
+        const t = Number(k);
+        if (!Number.isFinite(pctOk) || t > now || now - t > 2 * HOUR) continue;
+        if (!best || t > best.t) best = { t, ok: pctOk / 100 };
+    }
+    return best;
+}
+
+/**
+ * Google Cloud incidents that touch this Vertex connection now (product Vertex Gemini / Gemini / Vertex AI,
+ * and the region in the key, if Google names locations). Exported for testing.
+ */
+export function incidentFor(d, key, now) {
+    if (!usesGoogle(key)) return null;
+    // A relay sends Gemini to Vertex (location global unless the relay sets VERTEX_LOCATION): count it as global
+    const region = relayOfKey(key) ? 'global' : (String(key).split('@')[1] || '');
+    const list = d.ext?.google?.incidents || [];
+    let best = null;
+    for (const inc of list) {
+        const begin = Date.parse(inc.begin);
+        const end = inc.end ? Date.parse(inc.end) : null;
+        if (!Number.isFinite(begin) || begin > now || (end != null && end <= now)) continue;
+        const locs = inc.locs || [];
+        let w = SEVERITY_WEIGHT[inc.severity] ?? 0.3;
+        if (locs.length && region) {
+            const hit = locs.some(l => String(l).toLowerCase() === region.toLowerCase());
+            if (!hit) {
+                if (region === 'global') w *= 0.5; // global routes to many regions: partly affected
+                else continue;
+            }
+        }
+        if (!best || w > best.weight) best = { ...inc, weight: w, beginT: begin };
+    }
+    return best;
+}
+
+const SEVERITY_WEIGHT = { high: 0.6, medium: 0.35, low: 0.15 };
+
+// ---------------------------------------------------------------- "are we in an outage?" (memory beyond 20 minutes)
+
+/**
+ * How long outages last, as a Weibull curve with shape < 1 (the longer one has gone on, the longer it tends to go on).
+ * Big LLM services: mean time to recover 2.94 h (Chu et al., ICPE 2025: OpenAI, Anthropic, Character.AI, 537 incidents);
+ * Vertex Gemini incidents on Google's status page: about 2 h to several days.
+ * A 429 from shared capacity (Vertex dynamic shared quota) clears in minutes; 10 min mean as a start.
+ * Once there are 3+ of my own recoveries, their median sets the scale instead.
+ */
+const WEIBULL_K = 0.7;
+const GAMMA_1_PLUS_1_OVER_K = 1.2658; // Γ(1 + 1/0.7)
+export const OUTAGE_MEAN_MIN = { quota: 10, overload: 176 };
+
+function weibullScaleMin(cls, myMedianMin) {
+    if (Number.isFinite(myMedianMin) && myMedianMin > 0) return myMedianMin / Math.pow(Math.LN2, 1 / WEIBULL_K);
+    return (OUTAGE_MEAN_MIN[cls] ?? OUTAGE_MEAN_MIN.overload) / GAMMA_1_PLUS_1_OVER_K;
+}
+
+const weibullSurv = (xMin, lam) => Math.exp(-Math.pow(Math.max(0, xMin) / lam, WEIBULL_K));
+
+/**
+ * Bayesian online changepoint detection (Adams & MacKay 2007) over the "did a reply arrive" events:
+ * keeps a probability for "the current stretch (regime) began k events ago", each with its own
+ * beta-distributed failure rate. It works in events, not minutes, so a run of failures is not forgotten
+ * when nobody sends anything for a while; the Weibull curve above then says how likely it is still going on.
+ * Public hourly events are left out (they are averages, not single tries). Exported for testing.
+ */
+export function outageState(events, now, { recoveryMin = {} } = {}) {
+    const ev = events.filter(e => e.src !== 'ext' && e.t <= now && now - e.t <= 3 * DAY);
+    if (!ev.length) return null;
+    const H = 1 / 40; // chance that a new stretch starts at any event
+    const A0 = 1, B0 = 4; // prior failure rate of a stretch: 20%
+    const pred = (f, a, b, w) => Math.pow(f * (a / (a + b)) + (1 - f) * (b / (a + b)), w);
+    let runs = [{ p: 1, a: A0, b: B0, start: 0 }];
+    for (let i = 0; i < ev.length; i++) {
+        const f = clamp(ev[i].fail, 0, 1);
+        // Retries of a failing server are evidence here, so bursts are not thinned out (unlike the hour pattern)
+        const w = (ev[i].src === 'gen' ? 1 : (ev[i].bw ?? 1)) * (ev[i].src === 'gen' ? (ev[i].mult || 1) : 1);
+        let cp = 0;
+        const next = [];
+        for (const r of runs) {
+            const like = pred(f, r.a, r.b, w);
+            next.push({ p: r.p * like * (1 - H), a: r.a + w * f, b: r.b + w * (1 - f), start: r.start });
+            cp += r.p * H;
+        }
+        next.push({ p: cp * pred(f, A0, B0, w), a: A0 + w * f, b: B0 + w * (1 - f), start: i });
+        const tot = next.reduce((x, r) => x + r.p, 0) || 1;
+        for (const r of next) r.p /= tot;
+        runs = next.filter(r => r.p > 1e-7).sort((x, y) => y.p - x.p).slice(0, 200);
+    }
+    const failRate = runs.reduce((x, r) => x + r.p * r.a / (r.a + r.b), 0);
+    const top = runs[0];
+    const regime = ev.slice(top.start);
+    const fails = regime.filter(e => e.fail >= 0.6);
+    const active = failRate >= 0.45 && fails.length >= 2;
+    if (!active) return { active: false, failRate };
+    // Failure rate inside the current stretch only (the mixture above also counts calmer, longer stretches)
+    const rate = (regime.reduce((x, e) => x + clamp(e.fail, 0, 1), 0) + 0.5) / (regime.length + 1);
+    const counts = {};
+    for (const e of fails) counts[e.cls] = (counts[e.cls] || 0) + 1;
+    const cls = (counts.quota || 0) > fails.length / 2 ? 'quota' : 'overload';
+    const lam = weibullScaleMin(cls, recoveryMin[cls]);
+    const start = fails[0].t;
+    const lastObs = regime.at(-1).t;
+    const stillAt = (t) => clamp(weibullSurv((t - start) / MIN, lam) / weibullSurv((lastObs - start) / MIN, lam), 0, 1);
+    const D = Math.max(0, (now - start) / MIN);
+    const moreMin = Math.pow(Math.pow(D, WEIBULL_K) + Math.pow(lam, WEIBULL_K) * Math.LN2, 1 / WEIBULL_K) - D;
+    return {
+        active, failRate: Math.max(failRate, rate), cls, counts, start, lastObs, failures: fails.length, n: regime.length,
+        pStill: stillAt(now), stillAt, moreMin,
+    };
 }
 
 /**
@@ -354,6 +737,7 @@ export function hourlyFailure(events, t, now, halfLifeDays) {
         sw += w;
         sf += w * e.fail;
         if (e.cls === 'quota') sq += w;
+        if (e.cls === 'masked') sq += w * 0.5; // hidden 429s behind a relay
         if (e.cls === 'overload' || e.cls === 'network') so += w;
         if (e.cls === 'hang' || e.cls === 'empty' || e.cls === 'noreply') sh += w;
     }
@@ -376,7 +760,7 @@ export function liveState(events, now) {
     const recent = [];
     for (const e of events) {
         const age = now - e.t;
-        if (age < 0 || age > 20 * MIN) continue;
+        if (e.src === 'ext' || age < 0 || age > 20 * MIN) continue;
         const w = Math.pow(0.5, age / (8 * MIN));
         sw += w;
         sf += w * e.fail;
@@ -390,6 +774,7 @@ export function liveState(events, now) {
 /** Typical minutes from a quota/overload failure until the next success. */
 export function recoveryMinutes(events, cls) {
     const gaps = [];
+    events = events.filter(e => e.src !== 'ext');
     for (let i = 0; i < events.length; i++) {
         if (events[i].cls !== cls) continue;
         if (i > 0 && events[i - 1].cls === cls && events[i].t - events[i - 1].t < 10 * MIN) continue; // count each streak once
@@ -499,6 +884,46 @@ export function qualityMood(dist, rated) {
 }
 
 /**
+ * What a relay adds to the reasons: its own /health (set-up problems, how many keys and regions it rotates through)
+ * and what its recent tries looked like. Reasons only: the numbers already come from the events. Exported for testing.
+ */
+export function relayNotes(d, key, now) {
+    const relay = relayOfKey(key);
+    if (!relay) return null;
+    const notes = [];
+    const h = d.relays?.[relay.base] || null;
+    let problem = null;
+    if (h && now - h.t <= 2 * HOUR) {
+        const ago = fmtMin((now - h.t) / MIN);
+        if (!h.ok) {
+            problem = `중계 상태 확인이 안 돼요 (${ago} 전: ${h.err || '응답 없음'})`;
+        } else if (h.app === 'dreamland') {
+            const bad = [];
+            if (!h.keyOk) bad.push('RELAY_KEY가 비어 있어요');
+            if ((h.googleKeys ?? 1) + (h.studioKeys ?? 0) === 0) bad.push('구글 키(API_1 …)가 없어요');
+            if (h.unreadable) bad.push(`읽지 못한 키 ${h.unreadable}개`);
+            if (bad.length) problem = `중계 설정 확인 필요: ${bad.join(', ')}`;
+            else {
+                const start = relay.region || h.regions?.[0] || '';
+                notes.push(`중계 상태: 구글 키 ${h.googleKeys ?? '-'}개${h.studioKeys ? ` + AI Studio 키 ${h.studioKeys}개` : ''}`
+                    + `${h.regions?.length ? ` · 막히면 지역 ${h.regions.length}곳을 돌아요${start ? ` (${regionLabel(relay.kind, start)}부터)` : ''}` : ''}`);
+            }
+        }
+    }
+    if (problem) notes.push(problem);
+    const recent = d.gens.filter(g => keyMatch(g.key, key) && !g.stopped && g.t <= now && now - g.t <= HOUR);
+    const masked = recent.filter(g => g.masked && outcomeOf(g) === 'ok').length;
+    if (masked) notes.push(`최근 1시간 중계가 다시 시도해서 늦게 받은 답장 ${masked}번 (가려진 429로 보고 조금 반영해요)`);
+    const gaveUp = recent.filter(g => g.relay && FAIL_WEIGHT[outcomeOf(g)] >= 1).at(-1);
+    if (gaveUp) {
+        const r = gaveUp.relay;
+        const how = r.tries ? `${r.tries}번 시도${r.hops > 1 ? ` (경로 ${r.hops}곳)` : ''}` : r.rounds > 1 ? `${r.rounds}번 돌려 본` : '모든 키·지역을 시도한';
+        notes.push(`${fmtMin((now - gaveUp.t) / MIN)} 전 중계가 ${how} 끝에 실패했어요`);
+    }
+    return { relay, health: h, problem, notes };
+}
+
+/**
  * Full prediction for connection `key` at time `now`. Exported for testing.
  */
 export function predict(d, settings, key, now) {
@@ -514,10 +939,28 @@ export function predict(d, settings, key, now) {
     const quality = qualityAt(qev, now, now, hl);
     const reasons = [];
 
-    // Chance of no reply now: recent events first, this hour's history as the prior
+    // Chance of no reply now: recent events first, then how it goes for everyone right now (public status),
+    // this hour's history as the prior
+    const ext = extNow(d, key, now);
     let pFail = null;
-    if (live.sw) pFail = (live.sf + 1.5 * (hour.p ?? 0.1)) / (live.sw + 1.5);
-    else if (hour.p != null) pFail = hour.p;
+    if (live.sw || ext) {
+        const extW = ext ? 1 : 0;
+        const prior = hour.p ?? (ext ? 1 - ext.ok : 0.1);
+        pFail = (live.sf + 1.5 * prior + extW * (ext ? 1 - ext.ok : 0)) / (live.sw + 1.5 + extW);
+    } else if (hour.p != null) pFail = hour.p;
+    // An outage is remembered past the 20-minute window: mix in "still in the outage" by its recovery curve
+    const recoveryMin = { quota: recoveryMinutes(ev, 'quota'), overload: recoveryMinutes(ev, 'overload') };
+    const outage = outageState(ev, now, { recoveryMin });
+    const pFailCalm = pFail;
+    if (outage?.active && pFail != null) {
+        pFail = Math.max(pFail, outage.pStill * outage.failRate + (1 - outage.pStill) * pFail);
+    }
+    // Google announced an incident for this product/region
+    const incident = incidentFor(d, key, now);
+    if (incident) pFail = 1 - (1 - (pFail ?? 0.15)) * (1 - incident.weight);
+    // My own key's limit (not the server): the latest result of this connection, nothing went through since
+    const lastOwn = d.gens.filter(g => keyMatch(g.key, key) && !g.stopped && g.t <= now).at(-1);
+    const limit = lastOwn && outcomeOf(lastOwn) === 'limit' && now - lastOwn.t < 24 * HOUR ? lastOwn : null;
     const pReply = pFail == null ? null : 1 - pFail;
     const score = pReply == null ? null : scoreFrom(pReply, quality.dist, lat.ratio);
     const pGood = pReply == null ? null : pReply * quality.dist.good;
@@ -542,11 +985,34 @@ export function predict(d, settings, key, now) {
     const lastAuto = qev.filter(e => e.src === 'auto' && now - e.t < HOUR).at(-1);
     if (lastAuto) reasons.push(`${Math.round((now - lastAuto.t) / MIN)}분 전 답장이 망가져 보였어요 (${lastAuto.why})`);
 
+    if (outage?.active) {
+        const ago = Math.max(1, Math.round((now - outage.start) / MIN));
+        const what = outage.cls === 'quota' ? '429' : '과부하·빈 답장 같은 실패';
+        reasons.push(`장애 중으로 보여요: ${fmtMin(ago)} 전부터 ${what} ${outage.failures}번 (이 구간 실패율 ${pct(outage.failRate)})`);
+        reasons.push(`아직 장애가 이어질 확률 ${pct(outage.pStill)} · 이런 장애는 보통 ${fmtMin(outage.moreMin)} 정도 더 가요`);
+    }
+    if (ext) {
+        const src = String(key).includes('@') ? '이 프로바이더' : '자동 라우팅 프로바이더들';
+        reasons.push(`NanoGPT 공개 기록: 지난 1시간 ${src} 성공률 ${pct(ext.ok)} (모든 사용자 기준)`);
+    }
+    if (incident) {
+        const since = new Date(incident.beginT).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        reasons.push(`Google이 장애를 공지했어요: ${incident.title || incident.products?.[0] || 'Vertex'} (${since}부터, 심각도 ${incident.severity || '-'})`);
+    }
+    const relayInfo = relayNotes(d, key, now);
+    if (relayInfo) reasons.push(...relayInfo.notes);
+    if (limit) {
+        const ra = limit.retryAfter ? ` · 서버가 ${fmtMin(limit.retryAfter / 60)} 뒤에 다시 하라고 했어요` : '';
+        reasons.push(`내 키 한도 초과로 막혀 있어요${limit.limitWhy ? ` (${limit.limitWhy})` : ''}. 서버 문제가 아니라서 예측에는 안 넣어요. 하루 한도는 보통 UTC 0시(한국 오전 9시)에 풀려요${ra}`);
+    }
+
     let recovery = null;
-    if (live.lastFail && now - live.lastFail.t < 15 * MIN && (live.lastFail.cls === 'quota' || live.lastFail.cls === 'overload')) {
+    if (!outage?.active && live.lastFail && now - live.lastFail.t < 15 * MIN && (live.lastFail.cls === 'quota' || live.lastFail.cls === 'overload')) {
         const m = recoveryMinutes(ev, live.lastFail.cls);
         recovery = { cls: live.lastFail.cls, minutes: m };
-        reasons.push(m != null ? `${CLASS_LABEL[live.lastFail.cls]}: 보통 ${Math.max(1, Math.round(m))}분 뒤 회복돼요` : `${CLASS_LABEL[live.lastFail.cls]} 발생 중`);
+        const lastGen = d.gens.filter(g => g.t === live.lastFail.t).at(-1);
+        const ra = lastGen?.retryAfter ? ` · 서버가 ${fmtMin(lastGen.retryAfter / 60)} 뒤에 다시 하라고 했어요` : '';
+        reasons.push((m != null ? `${CLASS_LABEL[live.lastFail.cls]}: 보통 ${Math.max(1, Math.round(m))}분 뒤 회복돼요` : `${CLASS_LABEL[live.lastFail.cls]} 발생 중`) + ra);
     }
 
     const evidence = hour.neff + Math.min(live.n, 4) + Math.min(quality.neff, 3);
@@ -555,12 +1021,23 @@ export function predict(d, settings, key, now) {
     const forecast = [];
     const startHour = new Date(now);
     startHour.setMinutes(0, 0, 0);
+    const incLam = weibullScaleMin('overload', recoveryMin.overload);
     for (let i = 1; i <= 24; i++) {
         const t = startHour.getTime() + i * HOUR;
         const h = hourlyFailure(ev, t, now, hl);
         const q = qualityAt(qev, t, now, hl);
         const known = h.p != null && h.neff >= 0.3;
-        const reply = known ? 1 - h.p : null;
+        let hp = h.p;
+        // An ongoing outage or incident fades out along its recovery curve over the next hours
+        if (known && outage?.active) {
+            const still = outage.stillAt(t);
+            hp = Math.max(hp, still * outage.failRate + (1 - still) * hp);
+        }
+        if (known && incident) {
+            const still = clamp(weibullSurv((t - incident.beginT) / MIN, incLam) / weibullSurv((now - incident.beginT) / MIN, incLam), 0, 1);
+            hp = 1 - (1 - hp) * (1 - incident.weight * still);
+        }
+        const reply = known ? 1 - hp : null;
         forecast.push({
             t, reply, dist: q.dist, qneff: q.neff, neff: h.neff, quota: h.quota, overload: h.overload, hang: h.hang,
             score: known ? scoreFrom(reply, q.dist, null) : null,
@@ -571,6 +1048,7 @@ export function predict(d, settings, key, now) {
     return {
         score, pReply, pGood, quality, mood: qualityMood(quality.dist, quality.rated),
         label: labelFor(score), confidence, reasons, forecast, recovery, lat,
+        outage: outage?.active ? outage : null, ext, incident, limit, pFailCalm, relay: relayInfo,
         events: ev.length, qualityEvents: qev.length,
     };
 }
@@ -648,16 +1126,22 @@ function finalize() {
         ms: Math.round(p.end - p.t0), ttft: p.ttft != null ? Math.round(p.ttft) : null,
     };
     if (p.mesDate != null) rec.mesDate = String(p.mesDate);
+    const ra = p.errText ? retryAfterSec(p.errText) : null;
+    if (ra) rec.retryAfter = ra;
     if (cls === 'ok' && !stopped) {
         rec.len = p.text.replace(/\s+/g, ' ').trim().length;
         const typical = median(data.gens.filter(g => keyMatch(g.key, p.key) && g.len).slice(-30).map(g => g.len));
         const sus = detectBroken(p.text, typical);
         if (sus) rec.sus = sus;
+        // Through a relay: a reply that started far later than usual means the relay retried behind the scenes
+        if (relayOfKey(p.key) && maskedRetry(rec, data.gens.filter(g => keyMatch(g.key, p.key) && p.t - g.t <= 14 * DAY).slice(-60))) rec.masked = true;
     }
+    if (p.relayTries && cls !== 'ok') rec.relay = p.relayTries;
     data.gens.push(rec);
     saveData();
     refreshBadge();
     if (cls === 'ok' && !stopped) setTimeout(maybePrompt, 1500);
+    if (cls === 'quota') checkNanoLimit(rec);
 }
 
 // Error toasts during a generation count as failures (watch the toast container, do not patch toastr)
@@ -677,6 +1161,8 @@ function noteToast(n) {
     const fromApi = !title || /API|generation|Chat Completion|Vertex|Google|NanoGPT/i.test(title) || classifyError(msg) !== 'other';
     if (fromApi) pending.apiError = true;
     if (!pending.errText) pending.errText = `${title ? `${title}: ` : ''}${msg}`.slice(0, 400);
+    // A relay's "tried=..." list can sit past the cut above: read it from the whole message
+    if (!pending.relayTries) pending.relayTries = relayTries(msg);
     // Close the record soon even if the end event is late
     clearTimeout(finalizeTimer);
     finalizeTimer = setTimeout(() => finalize(), 2500);
@@ -729,16 +1215,347 @@ async function pingOnce(name, url, sameOrigin) {
     data.pings.push({ t: Date.now(), target: name, ok, ms: Math.round(performance.now() - t0) });
 }
 
+/** GET a public JSON address from the browser: { status, json }. Never sends cookies or keys. */
+async function getJson(url) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10_000);
+    try {
+        const res = await fetch(url, { cache: 'no-store', credentials: 'omit', signal: ctrl.signal, headers: { Accept: 'application/json' } });
+        let json = null;
+        try { json = await res.json(); } catch { /* not JSON */ }
+        return { status: res.status, json };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * 1.5.2: asks the relay of the current connection how it is set up. DreamLand answers /health without a password
+ * (keys loaded, regions it rotates through); cfset answers only "/" ({ ok: true }) without its password, so for it
+ * this only says whether the worker is reachable. The relay password is never sent. Also logged as a ping.
+ */
+async function checkRelayHealth(r) {
+    const t0 = performance.now();
+    const t = Date.now();
+    let rec;
+    try {
+        let { status, json } = await getJson(r.healthUrl);
+        let info = status === 200 ? parseRelayHealth(json) : null;
+        if (!info && r.kind === 'cf') {
+            const root = await getJson(`${r.origin}/`);
+            if (root.status === 200 && root.json?.ok === true) info = { app: 'basic' };
+            else status = root.status;
+        }
+        rec = info ? { t, ok: true, ...info, err: null } : { t, ok: false, err: `응답 ${status}` };
+    } catch (err) {
+        rec = { t, ok: false, err: explainFetchError(err) };
+    }
+    rec.ms = Math.round(performance.now() - t0);
+    data.relays[r.base] = rec;
+    data.pings.push({ t, target: `${RELAY_KIND_LABEL[r.kind]} ${r.name}`, ok: rec.ok, ms: rec.ms });
+    return rec;
+}
+
 async function runPings() {
     const s = getSettings();
     data.lastPingAt = Date.now();
     const jobs = [];
     if (s.pingSillyTavern) jobs.push(pingOnce('SillyTavern 서버', '/version', true));
     for (const t of parseTargets(s.pingTargets)) jobs.push(pingOnce(t.name, t.url, false));
+    const relay = s.relayHealth ? currentRelay() : null;
+    if (relay) jobs.push(checkRelayHealth(relay));
     if (!jobs.length) return;
     await Promise.all(jobs);
     saveData();
     refreshBadge();
+}
+
+// ---------------------------------------------------------------- outside status (fetching)
+
+const NANO_PROVIDER_URLS = [
+    // SillyTavern 1.19.1 itself reads this (server side, without an API key) to list providers
+    m => `https://nano-gpt.com/api/models/${encodeURIComponent(m)}/providers`,
+    // the address in NanoGPT's provider-selection docs
+    m => `https://api.nano-gpt.com/api/models/${encodeURIComponent(m)}/providers`,
+];
+const GOOGLE_INCIDENTS_URL = 'https://status.cloud.google.com/incidents.json';
+const GOOGLE_PRODUCT_RE = /gemini|vertex|generative ai|agent platform/i;
+
+/** "nanogpt/zai-org/GLM-4.6@provider" -> { model: "zai-org/GLM-4.6", provider: "provider" }. Exported for testing. */
+export function nanoModelOf(key) {
+    const k = String(key);
+    if (!k.startsWith('nanogpt/')) return null;
+    const rest = k.slice('nanogpt/'.length);
+    const at = rest.lastIndexOf('@');
+    return at > 0 ? { model: rest.slice(0, at), provider: rest.slice(at + 1) } : { model: rest, provider: '' };
+}
+
+function toMs(v) {
+    if (v == null || v === '') return null;
+    if (typeof v === 'number') return v < 1e12 ? v * 1000 : v;
+    const n = Number(v);
+    if (Number.isFinite(n)) return n < 1e12 ? n * 1000 : n;
+    const t = Date.parse(v);
+    return Number.isFinite(t) ? t : null;
+}
+
+/**
+ * Reads NanoGPT's /api/models/{id}/providers answer. A fixed provider uses its own row; automatic
+ * routing averages the available providers. uptime.hourly is one success % per hour, oldest first,
+ * ending with the hour that starts at lastHourStart (null = too few requests that hour).
+ * Exported for testing.
+ */
+export function parseNanoProviders(json, provider = '', now = Date.now()) {
+    const rows = Array.isArray(json?.providers) ? json.providers : [];
+    if (!rows.length) return { hours: {}, uptimePct: null, ttftMs: null, providers: 0, supports: !!json?.supportsProviderSelection };
+    const pick = provider
+        ? rows.filter(r => String(r.provider).toLowerCase() === provider.toLowerCase())
+        : rows.filter(r => r.available !== false);
+    const sums = {};
+    const counts = {};
+    const ups = [];
+    const ttfts = [];
+    for (const r of pick) {
+        const up = r.uptime || {};
+        const hourly = Array.isArray(up.hourly) ? up.hourly : Array.isArray(r.hourly) ? r.hourly : [];
+        const fraction = hourly.length && hourly.every(v => v == null || (v >= 0 && v <= 1)) && hourly.some(v => v != null && v > 0 && v < 1);
+        let last = toMs(up.lastHourStart ?? r.lastHourStart);
+        if (last == null) { const d = new Date(now); d.setMinutes(0, 0, 0); last = d.getTime() - HOUR; }
+        last = Math.floor(last / HOUR) * HOUR;
+        hourly.forEach((v, i) => {
+            if (v == null || !Number.isFinite(Number(v))) return;
+            const t = last - (hourly.length - 1 - i) * HOUR;
+            const val = clamp(Number(v) * (fraction ? 100 : 1), 0, 100);
+            sums[t] = (sums[t] || 0) + val;
+            counts[t] = (counts[t] || 0) + 1;
+        });
+        const u = Number(up.uptimePct ?? r.uptimePct);
+        if (Number.isFinite(u)) ups.push(u <= 1 && fraction ? u * 100 : u);
+        const tt = Number(r.ttftMs);
+        if (Number.isFinite(tt) && tt > 0) ttfts.push(tt);
+    }
+    const hours = {};
+    for (const t of Object.keys(sums)) hours[t] = Math.round(sums[t] / counts[t] * 10) / 10;
+    return {
+        hours,
+        uptimePct: ups.length ? Math.round(ups.reduce((a, b) => a + b, 0) / ups.length * 10) / 10 : null,
+        ttftMs: median(ttfts),
+        providers: pick.length,
+        supports: !!json?.supportsProviderSelection,
+    };
+}
+
+/** Keeps only Gemini/Vertex incidents that are ongoing or ended in the last 3 days, in a small shape. Exported for testing. */
+export function compactIncidents(json, now = Date.now()) {
+    const list = Array.isArray(json) ? json : Array.isArray(json?.incidents) ? json.incidents : [];
+    const out = [];
+    for (const inc of list) {
+        const products = (inc.affected_products || []).map(p => p?.title || p?.current_title || '').filter(Boolean);
+        const text = `${products.join(' ')} ${inc.service_name || ''}`;
+        if (!GOOGLE_PRODUCT_RE.test(text)) continue;
+        const end = inc.end ? Date.parse(inc.end) : null;
+        if (end != null && now - end > 3 * DAY) continue;
+        const locs = (inc.currently_affected_locations || inc.most_recent_update?.affected_locations || []).map(l => l?.id || l?.title).filter(Boolean);
+        out.push({
+            id: String(inc.id || inc.number || ''),
+            begin: inc.begin, end: inc.end || null,
+            severity: String(inc.severity || '').toLowerCase(),
+            title: products.find(p => /gemini/i.test(p)) || products[0] || inc.service_name || '',
+            products: products.slice(0, 6), locs: locs.slice(0, 40),
+            desc: String(inc.external_desc || '').slice(0, 160),
+        });
+        if (out.length >= 20) break;
+    }
+    return out;
+}
+
+/** Drops stored public hours older than 14 days and entries for connections not looked at for 14 days. */
+function trimExt(ext, now) {
+    if (!ext?.nano) return;
+    for (const [k, st] of Object.entries(ext.nano)) {
+        if (!st || now - (st.t || 0) > 14 * DAY) { delete ext.nano[k]; continue; }
+        for (const h of Object.keys(st.hours || {})) if (now - Number(h) > 14 * DAY) delete st.hours[h];
+    }
+}
+
+function explainFetchError(err) {
+    const m = String(err?.message || err);
+    if (/proxy is disabled/i.test(m)) return '실리태번 CORS 프록시가 꺼져 있어요 (config.yaml enableCorsProxy)';
+    if (/HTTP 40[13]/.test(m)) return `접근 거부 (${m}) — 키가 필요한 주소일 수 있어요`;
+    if (/HTTP \d+/.test(m)) return `서버 응답 ${m}`;
+    if (/abort/i.test(m)) return '시간 초과 (10초)';
+    if (err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(m)) return '브라우저가 막았어요 (CORS) 또는 연결 실패';
+    return m.slice(0, 120);
+}
+
+async function fetchJson(url, sameOrigin = false) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10_000);
+    try {
+        const opts = { cache: 'no-store', signal: ctrl.signal, headers: { Accept: 'application/json' } };
+        if (!sameOrigin) opts.credentials = 'omit';
+        const res = await fetch(url, opts);
+        if (!res.ok) {
+            const body = await res.text().catch(() => '');
+            throw new Error(/proxy is disabled/i.test(body) ? 'CORS proxy is disabled' : `HTTP ${res.status}`);
+        }
+        return await res.json();
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * Public status: straight from the browser first; if the browser blocks it and the user allowed it,
+ * through SillyTavern's own CORS proxy (/proxy/<url>, needs enableCorsProxy in config.yaml).
+ */
+async function fetchPublic(urls, s) {
+    let lastErr = null;
+    for (const url of urls) {
+        try {
+            return { json: await fetchJson(url), via: 'direct', url };
+        } catch (err) {
+            lastErr = err;
+        }
+    }
+    if (s.extUseProxy) {
+        for (const url of urls) {
+            try {
+                return { json: await fetchJson(`/proxy/${url}`, true), via: 'proxy', url };
+            } catch (err) {
+                lastErr = err;
+            }
+        }
+    }
+    throw lastErr || new Error('no address');
+}
+
+let extRunning = false;
+
+/** Fetches what the current connection needs (NanoGPT providers or Google incidents). Never throws. */
+async function runExternal({ manual = false } = {}) {
+    const s = getSettings();
+    if (extRunning || (!s.extStatus && !manual)) return null;
+    extRunning = true;
+    const key = connKey();
+    const now = Date.now();
+    data.ext.lastAt = now;
+    const result = { key, kind: null, ok: false, via: null, err: null };
+    try {
+        const nano = nanoModelOf(key);
+        if (nano?.model) {
+            result.kind = 'nano';
+            const prev = data.ext.nano[key] || { hours: {} };
+            try {
+                const { json, via } = await fetchPublic(NANO_PROVIDER_URLS.map(f => f(nano.model)), s);
+                const parsed = parseNanoProviders(json, nano.provider, now);
+                data.ext.nano[key] = { ...parsed, hours: { ...(prev.hours || {}), ...parsed.hours }, t: now, via, err: null };
+                Object.assign(result, { ok: true, via });
+            } catch (err) {
+                data.ext.nano[key] = { ...prev, t: prev.t || now, errAt: now, err: explainFetchError(err) };
+                result.err = data.ext.nano[key].err;
+            }
+        } else if (usesGoogle(key)) {
+            result.kind = 'google';
+            try {
+                const { json, via } = await fetchPublic([GOOGLE_INCIDENTS_URL], s);
+                data.ext.google = { t: now, via, incidents: compactIncidents(json, now), err: null };
+                Object.assign(result, { ok: true, via });
+            } catch (err) {
+                data.ext.google = { ...(data.ext.google || { incidents: [] }), errAt: now, err: explainFetchError(err) };
+                result.err = data.ext.google.err;
+            }
+        }
+        saveData();
+        refreshBadge();
+        updateExtStatusLine();
+    } finally {
+        extRunning = false;
+    }
+    if (manual) {
+        if (!result.kind) toastr.info('지금 연결(NanoGPT·Vertex AI·Gemini 중계가 아님)은 공개 상태 정보가 없어요.', 'Server Pulse');
+        else if (result.ok) toastr.success(`${result.kind === 'nano' ? 'NanoGPT 프로바이더 성공률' : 'Google Cloud 장애 공지'}를 불러왔어요 (${result.via === 'proxy' ? '실리태번 프록시 경유' : '브라우저에서 바로'}).`, 'Server Pulse');
+        else toastr.warning(result.err || '불러오지 못했어요', '외부 상태');
+    }
+    return result;
+}
+
+/** One line for the settings panel and the dashboard: what the outside status for this connection looks like. */
+function extStatusText(key = connKey()) {
+    const s = getSettings();
+    const nano = nanoModelOf(key);
+    const proxyHint = s.extUseProxy ? '' : ' · 아래 "CORS 프록시로 다시 시도"를 켜면 될 수도 있어요';
+    if (nano) {
+        const st = data.ext.nano[key];
+        if (!st) return s.extStatus ? 'NanoGPT: 아직 안 불러왔어요' : 'NanoGPT: 꺼져 있어요';
+        const when = st.t ? new Date(st.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '-';
+        if (st.err && (!st.t || (st.errAt || 0) >= st.t)) return `NanoGPT: 못 불러왔어요 — ${st.err}${/CORS/.test(st.err) ? proxyHint : ''}`;
+        const n = Object.keys(st.hours || {}).length;
+        return `NanoGPT: ${when} 불러옴 (${st.via === 'proxy' ? '프록시' : '브라우저'}) · 프로바이더 ${st.providers}곳 · 24시간 성공률 ${st.uptimePct ?? '-'}% · 첫 글자 ${fmtMs(st.ttftMs)} · 시간별 기록 ${n}시간`;
+    }
+    if (usesGoogle(key)) {
+        const g = data.ext.google;
+        if (!g) return s.extStatus ? 'Google Cloud: 아직 안 불러왔어요' : 'Google Cloud: 꺼져 있어요';
+        if (g.err && (!g.t || (g.errAt || 0) >= g.t)) return `Google Cloud: 못 불러왔어요 — ${g.err}${/CORS/.test(g.err) ? proxyHint : ''}`;
+        const now = Date.now();
+        const open = (g.incidents || []).filter(i => !i.end || Date.parse(i.end) > now).length;
+        const when = new Date(g.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        return `Google Cloud: ${when} 불러옴 (${g.via === 'proxy' ? '프록시' : '브라우저'}) · 진행 중인 Gemini·Vertex 장애 ${open}건`;
+    }
+    return '지금 연결은 공개 상태 정보가 없어요 (NanoGPT, Vertex AI, Gemini 중계만 지원)';
+}
+
+function updateExtStatusLine() {
+    const el = document.getElementById('sp_ext_status');
+    if (el) el.textContent = extStatusText();
+}
+
+// ---------------------------------------------------------------- NanoGPT: whose 429 is it?
+
+let lastCreditCheck = 0;
+
+/**
+ * SillyTavern shows only the HTTP status text for a NanoGPT error ("Too Many Requests"), not NanoGPT's code,
+ * so a 429 can be the server or my own subscription limit. ST 1.19 has /api/nanogpt/credits (balance and
+ * subscription usage, read on the ST server with the saved key): if the subscription's daily or weekly
+ * allowance is used up, the 429 was mine. Exported for testing.
+ */
+export function limitFromCredits(c) {
+    if (!c || typeof c !== 'object') return null;
+    const sub = c.subscription;
+    if (sub?.active && !sub.allowOverage) {
+        const out = (u) => u && (u.remaining <= 0 || u.percentUsed >= 100);
+        if (out(sub.daily_tokens)) return '구독 하루 토큰 한도';
+        if (out(sub.weekly_tokens)) return '구독 주간 토큰 한도';
+    }
+    if (!sub?.active && Number.isFinite(c.usd_balance) && c.usd_balance <= 0 && !(c.nano_balance > 0)) return '잔액 없음';
+    return null;
+}
+
+async function checkNanoLimit(rec) {
+    const s = getSettings();
+    if (!s.nanoLimitCheck || rec.cls !== 'quota' || !String(rec.key).startsWith('nanogpt/')) return;
+    if (Date.now() - lastCreditCheck < 5 * MIN) {
+        // A recent check already found the limit: the same goes for this one
+        if (lastCreditCheck && checkNanoLimit.why) Object.assign(rec, { cls: checkNanoLimit.why === '잔액 없음' ? 'config' : 'limit', limitWhy: checkNanoLimit.why });
+        return;
+    }
+    lastCreditCheck = Date.now();
+    checkNanoLimit.why = null;
+    try {
+        const res = await fetch('/api/nanogpt/credits', { method: 'POST', headers: SillyTavern.getContext().getRequestHeaders(), body: '{}' });
+        if (!res.ok) return; // older ST or no key
+        const why = limitFromCredits(await res.json());
+        checkNanoLimit.why = why;
+        if (why) {
+            rec.cls = why === '잔액 없음' ? 'config' : 'limit';
+            rec.limitWhy = why;
+            saveData();
+            refreshBadge();
+        }
+    } catch (err) {
+        console.debug(LOG, 'credits check', err);
+    }
 }
 
 // ---------------------------------------------------------------- API probe
@@ -1048,7 +1865,9 @@ function refreshBadge() {
     if (el.parentElement !== document.body || document.body.lastElementChild !== el) document.body.appendChild(el);
     const p = predict(data, s, connKey(), Date.now());
     el.className = `sp-badge sp-pos-${s.badgePos || 'top-right'} ${p.label.cls}`;
-    el.innerHTML = `<span class="sp-dot"></span>${p.pReply == null ? '?' : pct(p.pReply)}${p.mood ? `<span class="sp-mood">${p.mood.emoji}</span>` : ''}`;
+    // Worry first: my key's limit, then an outage (mine or announced), then reply quality
+    const flag = p.limit ? '🔒' : (p.outage || p.incident) ? '⚠️' : p.relay?.problem ? '🔧' : p.mood?.emoji || '';
+    el.innerHTML = `<span class="sp-dot"></span>${p.pReply == null ? '?' : pct(p.pReply)}${flag ? `<span class="sp-mood">${flag}</span>` : ''}`;
     el.title = `지금 보내면 답장이 올 가능성 ${p.pReply == null ? '-' : pct(p.pReply)}`
         + `${p.pGood == null ? '' : ` · 좋은 답장일 가능성 ${pct(p.pGood)}`} · ${p.label.text} (신뢰도 ${p.confidence})\n${p.reasons.join('\n')}\n클릭하면 자세히`;
 }
@@ -1088,12 +1907,15 @@ function qualityTable(now) {
 }
 
 function recentFailures(now) {
-    const fails = data.gens.filter(g => now - g.t <= DAY && !g.stopped && (outcomeOf(g) !== 'ok' || g.sus)).slice(-6).reverse();
+    const fails = data.gens.filter(g => now - g.t <= DAY && !g.stopped && (outcomeOf(g) !== 'ok' || g.sus || g.masked)).slice(-6).reverse();
     if (!fails.length) return '';
     return `<ul class="sp-fails">${fails.map(g => {
         const c = outcomeOf(g);
-        const tag = c === 'ok' ? '<span class="sp-fail-tag sp-f-broken">망가져 보임</span>' : `<span class="sp-fail-tag sp-f-${c}">${esc(CLASS_LABEL[c] || c)}</span>`;
-        const note = c === 'ok' ? g.sus : g.err;
+        const tag = c !== 'ok' ? `<span class="sp-fail-tag sp-f-${c}">${esc(CLASS_LABEL[c] || c)}</span>`
+            : g.sus ? '<span class="sp-fail-tag sp-f-broken">망가져 보임</span>'
+                : `<span class="sp-fail-tag sp-f-masked">${esc(CLASS_LABEL.masked)}</span>`;
+        const tries = g.relay?.tries ? `중계 ${g.relay.tries}번 시도` : g.relay?.rounds > 1 ? `중계 ${g.relay.rounds}번 돌림` : '';
+        const note = c === 'ok' ? (g.sus || (g.masked ? `${fmtMs(g.ttft ?? g.ms)} 걸림` : '')) : [g.err, tries].filter(Boolean).join(' · ');
         return `<li>${tag} ${new Date(g.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}${note ? ` <small>${esc(note)}</small>` : ''}</li>`;
     }).join('')}</ul>`;
 }
@@ -1172,6 +1994,24 @@ function heatmapHtml(now, s, key) {
     return `<div class="sp-heatmap">${rows}<div class="sp-hm-row"><span class="sp-hm-day"></span>${Array.from({ length: 24 }, (_, h) => `<span class="sp-hm-lab">${h % 6 === 0 ? h : ''}</span>`).join('')}</div></div>`;
 }
 
+function extDashHtml(key) {
+    const s = getSettings();
+    const relevant = nanoModelOf(key) || usesGoogle(key);
+    if (!relevant) return '';
+    let list = '';
+    const g = data.ext.google;
+    if (usesGoogle(key) && g?.incidents?.length) {
+        const now = Date.now();
+        list = `<ul class="sp-fails">${g.incidents.slice(0, 4).map(i => {
+            const on = !i.end || Date.parse(i.end) > now;
+            const when = new Date(i.begin).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+            return `<li><span class="sp-fail-tag ${on ? 'sp-f-overload' : 'sp-f-ok'}">${on ? '진행 중' : '끝남'}</span> ${esc(when)} ${esc(i.title)}${i.locs?.length ? ` <small>${esc(i.locs.slice(0, 5).join(', '))}${i.locs.length > 5 ? ' …' : ''}</small>` : ''}</li>`;
+        }).join('')}</ul>`;
+    }
+    return `<h4>외부 공개 상태 <span class="menu_button sp-ext-btn" title="NanoGPT 프로바이더 성공률 / Google Cloud 장애 공지를 지금 불러와요">지금 확인</span></h4>
+        <p class="sp-muted">${esc(extStatusText(key))}${s.extStatus ? '' : ' · 설정에서 "외부 공개 상태도 예측에 섞기"를 켜면 자동으로 불러와요'}</p>${list}`;
+}
+
 function qualityNowHtml(p) {
     const d = p.quality.dist;
     const seg = QUALITY.map(q => `<span class="sp-q-${q}" style="flex:${Math.max(0.01, d[q])}">${d[q] >= 0.12 ? `${RATE[q].emoji} ${pct(d[q])}` : ''}</span>`).join('');
@@ -1236,6 +2076,22 @@ function addWandMenuItem(tries = 0) {
     menu.appendChild(item);
 }
 
+/** 1.5.2: what the relay of this connection reported, and what the extension can't see through it. */
+function relayDashHtml(info, now) {
+    if (!info) return '';
+    const r = info.relay;
+    const h = info.health;
+    let line;
+    if (!h) line = getSettings().relayHealth ? '아직 중계 상태를 확인하지 않았어요. 핑 간격을 켜 두면 확인해요.' : '중계 상태 확인이 꺼져 있어요.';
+    else if (!h.ok) line = `<span class="sp-down">확인 안 됨</span> · ${esc(h.err || '')}`;
+    else if (h.app === 'dreamland') line = `<span class="sp-up">응답</span> · 구글 키 ${h.googleKeys ?? '-'}개${h.studioKeys ? ` + AI Studio ${h.studioKeys}개` : ''}${h.regions?.length ? ` · 지역 ${h.regions.length}곳` : ''}${h.colo ? ` · 받은 곳 ${esc(h.colo)}` : ''}`;
+    else line = '<span class="sp-up">응답</span> · 이 중계는 비밀번호 없이 상태를 알려주지 않아서 "살아 있는지"만 봐요';
+    const ago = h ? ` <small>(${fmtMin((now - h.t) / MIN)} 전)</small>` : '';
+    return `<h4>중계 · ${esc(r.name)}${r.region ? ` · ${esc(regionLabel(r.kind, r.region))}부터` : ''}</h4>
+        <p>${line}${ago}</p>
+        <p class="sp-muted">중계는 막히면 다른 키·지역으로 알아서 다시 보내요. 실리태번이 응답 헤더를 넘겨주지 않아서 실제로 어느 지역·키가 답했는지는 볼 수 없어요. 그래서 평소보다 한참 늦게 온 답장은 "가려진 실패"로 조금 반영하고, 중계가 모든 지역을 돌고도 실패하면 더 무겁게 반영해요.</p>`;
+}
+
 async function renderDashboard() {
     const s = getSettings();
     const now = Date.now();
@@ -1251,6 +2107,8 @@ async function renderDashboard() {
         ${qualityNowHtml(p)}
         <ul class="sp-reasons">${p.reasons.map(r => `<li>${esc(r)}</li>`).join('') || '<li>아직 데이터가 없어요. 몇 번 생성하면 바로 예측이 시작돼요.</li>'}</ul>
         <div class="sp-section">방금 답장 평가하기 <div class="sp-rates">${rateButtonsHtml()}</div></div>
+        ${extDashHtml(key)}
+        ${relayDashHtml(p.relay, now)}
         <h4>앞으로 24시간</h4>
         ${forecastHtml(p)}
         <h4>요일·시간별 답장 올 확률</h4>
@@ -1321,12 +2179,27 @@ function createSettingsUI() {
                 <label for="sp_probe_max">측정 최대 응답 토큰</label>
                 <input id="sp_probe_max" class="text_pole" type="number" min="1" max="4096" step="1" />
                 <small>추론(thinking) 모델은 토큰이 적으면 빈 답이 올 수 있어요. 측정에서는 빈 답도 "서버 응답함"으로 기록해요.</small>
+                <hr>
+                <label class="checkbox_label"><input id="sp_ext" type="checkbox" /><span>외부 공개 상태도 예측에 섞기 (NanoGPT 프로바이더 성공률 · Google Cloud 장애 공지)</span></label>
+                <small>키 없이 누구나 보는 공개 주소만 불러와요. NanoGPT는 그 모델을 쓰는 모든 사람의 시간별 성공률, Vertex AI는 Google이 공지한 Gemini·Vertex 장애예요. 못 불러와도 기존 예측은 그대로예요.</small>
+                <div id="sp_ext_opts">
+                    <label for="sp_ext_int">외부 상태 불러오는 간격(분)</label>
+                    <input id="sp_ext_int" class="text_pole" type="number" min="5" max="180" step="5" />
+                </div>
+                <label class="checkbox_label"><input id="sp_ext_proxy" type="checkbox" /><span>브라우저에서 막히면 실리태번 CORS 프록시로 다시 시도</span></label>
+                <small>⚠ 실리태번 <code>config.yaml</code>의 <code>enableCorsProxy: true</code>가 있어야 동작해요. 이 설정을 켜면 실리태번 서버가 아무 주소나 대신 불러 주는 통로가 열려요. 서버를 다른 사람과 같이 쓰거나 인터넷에 비밀번호 없이 열어 뒀다면 켜지 마세요.</small>
+                <div class="flex-container alignItemsCenter"><div id="sp_ext_now" class="menu_button menu_button_icon"><i class="fa-solid fa-globe"></i><span>지금 확인</span></div><small id="sp_ext_status"></small></div>
+                <label class="checkbox_label"><input id="sp_nano_limit" type="checkbox" /><span>NanoGPT 429가 오면 구독 한도 때문인지 확인</span></label>
+                <small>실리태번에는 NanoGPT 에러가 "Too Many Requests"로만 떠서 서버 탓인지 내 한도 탓인지 구분이 안 돼요. 켜 두면 429 직후 실리태번 서버에 잔액·구독 사용량을 물어봐서(실리태번의 "잔액 보기"와 같은 요청) 하루·주간 한도를 다 쓴 경우 "내 키 한도 초과"로 따로 기록해요.</small>
+                <hr>
                 <label for="sp_ping_int">핑 간격(분, 0 = 끔)</label>
                 <input id="sp_ping_int" class="text_pole" type="number" min="0" max="120" step="1" />
                 <label class="checkbox_label"><input id="sp_ping_st" type="checkbox" /><span>SillyTavern 서버 자체도 핑</span></label>
                 <label for="sp_targets">추가 핑 대상 (한 줄에 하나, <code>이름 | 주소</code>)</label>
                 <textarea id="sp_targets" class="text_pole" rows="3" placeholder="내 프록시 | https://example.com/"></textarea>
                 <small>API 키를 주소에 넣지 마세요. 핑은 "응답이 오는지"만 확인해요.</small>
+                <label class="checkbox_label"><input id="sp_relay_health" type="checkbox" /><span>중계(클라우드플레어 등)를 쓸 때 중계 상태도 확인</span></label>
+                <small>커스텀 주소가 DreamLand 같은 중계면 비밀번호 없이 열리는 <code>/health</code>만 불러와서 구글 키 수·돌리는 지역을 봐요. 중계 비밀번호는 보내지 않아요. 핑 간격마다, 그리고 중계를 바꿀 때 한 번 확인해요.</small>
                 <div class="flex-container">
                     <div id="sp_open" class="menu_button menu_button_icon"><i class="fa-solid fa-heart-pulse"></i><span>대시보드</span></div>
                     <div id="sp_rate_now" class="menu_button menu_button_icon"><i class="fa-solid fa-star"></i><span>지금 평가</span></div>
@@ -1363,6 +2236,14 @@ function createSettingsUI() {
     $('sp_badge_pos').value = s.badgePos || 'top-right';
     $('sp_badge_pos').addEventListener('change', () => { s.badgePos = $('sp_badge_pos').value; saveSettingsDebounced(); refreshBadge(); });
     bindCheck('sp_ping_st', 'pingSillyTavern');
+    bindCheck('sp_relay_health', 'relayHealth');
+    const syncExt = () => { $('sp_ext_opts').style.display = s.extStatus ? '' : 'none'; updateExtStatusLine(); };
+    bindCheck('sp_ext', 'extStatus', () => { syncExt(); refreshBadge(); if (s.extStatus) runExternal(); });
+    syncExt();
+    bindNum('sp_ext_int', 'extIntervalMin', 5, 180);
+    bindCheck('sp_ext_proxy', 'extUseProxy');
+    bindCheck('sp_nano_limit', 'nanoLimitCheck');
+    $('sp_ext_now').addEventListener('click', () => runExternal({ manual: true }));
     const syncAsk = () => { $('sp_auto_ask_opts').style.display = s.autoAsk ? '' : 'none'; };
     bindCheck('sp_auto_ask', 'autoAsk', syncAsk);
     syncAsk();
@@ -1423,7 +2304,7 @@ function createSettingsUI() {
         const { Popup, POPUP_RESULT } = SillyTavern.getContext();
         const ok = await Popup.show.confirm('기록 초기화', '평가·생성·API 측정·핑 기록을 모두 지울까요? 되돌릴 수 없어요.');
         if (ok !== POPUP_RESULT.AFFIRMATIVE) return;
-        data = { gens: [], pings: [], ratings: [], probes: [], lastPromptAt: Date.now(), lastPingAt: 0, lastProbeAt: 0 };
+        data = { ...emptyData(), lastPromptAt: Date.now() };
         saveData();
         refreshBadge();
         toastr.success('초기화했어요.');
@@ -1535,6 +2416,32 @@ if (globalThis.SillyTavern?.getContext) {
             for (const ev of [event_types.MAIN_API_CHANGED, event_types.CHATCOMPLETION_MODEL_CHANGED, event_types.CHATCOMPLETION_SOURCE_CHANGED, event_types.CONNECTION_PROFILE_LOADED, event_types.SETTINGS_UPDATED]) {
                 if (ev) eventSource.on(ev, () => setTimeout(refreshBadge, 200));
             }
+            // A different model or provider: fetch its public status soon (at most once a minute)
+            let lastExtKey = connKey();
+            for (const ev of [event_types.CHATCOMPLETION_MODEL_CHANGED, event_types.CHATCOMPLETION_SOURCE_CHANGED, event_types.CONNECTION_PROFILE_LOADED, event_types.SETTINGS_UPDATED]) {
+                if (ev) eventSource.on(ev, () => setTimeout(() => {
+                    const k = connKey();
+                    updateExtStatusLine();
+                    if (k === lastExtKey || !getSettings().enabled || !getSettings().extStatus) return;
+                    lastExtKey = k;
+                    if (Date.now() - data.ext.lastAt >= MIN) runExternal();
+                }, 500));
+            }
+            // 1.5.2: switched to a relay: ask its public /health once (at most once a minute per relay)
+            let lastRelayBase = currentRelay()?.base || '';
+            for (const ev of [event_types.CHATCOMPLETION_SOURCE_CHANGED, event_types.CONNECTION_PROFILE_LOADED, event_types.SETTINGS_UPDATED]) {
+                if (ev) eventSource.on(ev, () => setTimeout(async () => {
+                    const r = currentRelay();
+                    const base = r?.base || '';
+                    if (base === lastRelayBase) return;
+                    lastRelayBase = base;
+                    if (!r || !getSettings().enabled || !getSettings().relayHealth) return;
+                    if (Date.now() - (data.relays[base]?.t || 0) < MIN) return;
+                    await checkRelayHealth(r);
+                    saveData();
+                    refreshBadge();
+                }, 700));
+            }
             for (const ev of [event_types.CONNECTION_PROFILE_CREATED, event_types.CONNECTION_PROFILE_DELETED, event_types.CONNECTION_PROFILE_UPDATED]) {
                 if (ev) eventSource.on(ev, () => {
                     const sel = document.getElementById('sp_probe_profile');
@@ -1564,6 +2471,10 @@ if (globalThis.SillyTavern?.getContext) {
                     runProbe({ manual: true });
                     return;
                 }
+                if (e.target instanceof Element && e.target.closest('.sp-ext-btn')) {
+                    runExternal({ manual: true });
+                    return;
+                }
                 const btn = e.target instanceof Element ? e.target.closest('.sp-rate-btn') : null;
                 if (!btn) return;
                 e.stopPropagation();
@@ -1589,9 +2500,12 @@ if (globalThis.SillyTavern?.getContext) {
                 if (st.pingIntervalMin > 0 && Date.now() - data.lastPingAt >= st.pingIntervalMin * MIN) runPings();
                 if (st.probeIntervalMin > 0 && document.visibilityState === 'visible'
                     && Date.now() - data.lastProbeAt >= st.probeIntervalMin * MIN) runProbe();
+                if (st.extStatus && document.visibilityState === 'visible'
+                    && Date.now() - data.ext.lastAt >= Math.max(5, st.extIntervalMin || 15) * MIN) runExternal();
                 refreshBadge();
             }, MIN);
             if (getSettings().enabled && getSettings().pingIntervalMin > 0) runPings();
+            if (getSettings().enabled && getSettings().extStatus) runExternal();
             refreshBadge();
             console.log(LOG, 'ready');
         } catch (err) {
