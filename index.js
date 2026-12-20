@@ -51,6 +51,10 @@ const defaultSettings = Object.freeze({
     nanoLimitCheck: true,
     // 1.5.2: relays (DreamLand on Cloudflare / Vercel / Supabase, cfset): check the relay's own /health with the pings
     relayHealth: true,
+    // 1.6.0: borrow from similar connections, correct with how past predictions turned out, warn when first tokens slow down
+    pooling: true,
+    calibrate: true,
+    ttftWarn: true,
 });
 
 // ---------------------------------------------------------------- settings & data
@@ -432,6 +436,193 @@ export function keyMatch(recKey, key) {
     return !String(recKey).includes('@') && recKey === base;
 }
 
+// ---------------------------------------------------------------- 1.6.0: similar connections (borrow strength)
+
+/** "nanogpt/zai-org/GLM-4.6@prov" -> { src, model, suffix, route, family }. Exported for testing. */
+export function connParts(key) {
+    const k = String(key || '');
+    const slash = k.indexOf('/');
+    const src = slash > 0 ? k.slice(0, slash) : k;
+    const rest = slash > 0 ? k.slice(slash + 1) : '';
+    const at = rest.lastIndexOf('@');
+    const model = (at >= 0 ? rest.slice(0, at) : rest).toLowerCase();
+    const suffix = at >= 0 ? rest.slice(at + 1) : '';
+    // a relay suffix "cf:name:region" shares its route with "cf:name"
+    const route = suffix ? suffix.split(':').slice(0, 2).join(':') : '';
+    const bare = model.split('/').pop();
+    const family = (bare.match(/[a-z]+/) || [''])[0];
+    return { src, model: bare, suffix, route, family };
+}
+
+/**
+ * How much the records of connection `b` say about connection `a` (0..1; 1 = the same connection).
+ * Same model through another region/provider/relay counts most, then the same relay or host with another model,
+ * then the same model family, then the same source.
+ */
+export function connSimilarity(a, b) {
+    if (keyMatch(b, a) || keyMatch(a, b)) return 1;
+    const x = connParts(a);
+    const y = connParts(b);
+    let s = 0.03;
+    if (x.src === y.src) s = 0.12;
+    if (x.family && x.family === y.family) s = Math.max(s, x.src === y.src ? 0.25 : 0.15);
+    if (x.route && x.route === y.route && x.src === y.src) s = Math.max(s, 0.3);
+    if (x.model && x.model === y.model) s = Math.max(s, 0.5);
+    return s;
+}
+
+/** Below this similarity another connection is not borrowed from at all (different source and model family). */
+const MIN_POOL_SIM = 0.1;
+
+/**
+ * Empirical Bayes prior for "no reply" on connection `key`, from the other connections' records
+ * (Efron & Morris; beta-binomial fitted by the method of moments, which holds up best with few records).
+ * Returns { p, k, n }: prior failure rate, its strength in pseudo-records, and how many other connections fed it.
+ * Exported for testing.
+ */
+export function pooledPrior(d, key, now, halfLifeDays = 21) {
+    const per = new Map();
+    const add = (k, fail, t) => {
+        if (fail == null || t > now || keyMatch(k, key)) return;
+        const w = decay(now - t, halfLifeDays);
+        if (w < 0.02) return;
+        const e = per.get(k) || { w: 0, f: 0 };
+        e.w += w;
+        e.f += w * fail;
+        per.set(k, e);
+    };
+    for (const g of d.gens || []) if (!g.stopped) add(g.key, FAIL_WEIGHT[g.masked && outcomeOf(g) === 'ok' ? 'masked' : outcomeOf(g)], g.t);
+    for (const p of d.probes || []) add(p.key, FAIL_WEIGHT[p.cls || (p.ok ? 'ok' : 'other')], p.t);
+    const NEUTRAL = { p: 0.15, k: 2, n: 0 };
+    if (!per.size) return NEUTRAL;
+    let used = 0;
+    let sw = 0, sf = 0;
+    const rates = [];
+    for (const [k, e] of per) {
+        const sim = connSimilarity(key, k);
+        if (sim < MIN_POOL_SIM) continue; // unrelated models say nothing about this one
+        const w = sim * Math.min(e.w, 40); // one busy connection must not drown the rest
+        sw += w;
+        sf += sim * Math.min(e.w, 40) * (e.f / e.w);
+        if (e.w >= 3) rates.push({ r: e.f / e.w, n: e.w });
+        used++;
+    }
+    if (!used) return NEUTRAL;
+    // Pulled toward the neutral 15% while the similar connections have little to say
+    const p = (sf + 2 * NEUTRAL.p) / (sw + 2);
+    // Prior strength: how much connections differ from each other (between-connection spread)
+    let k = 4;
+    if (rates.length >= 3) {
+        const m = rates.reduce((x, r) => x + r.r, 0) / rates.length;
+        const v = rates.reduce((x, r) => x + (r.r - m) ** 2, 0) / (rates.length - 1);
+        const noise = rates.reduce((x, r) => x + m * (1 - m) / r.n, 0) / rates.length;
+        const tau2 = Math.max(v - noise, 1e-4);
+        k = m * (1 - m) / tau2 - 1;
+    }
+    // Weak similarity = weak prior; never stronger than the similar records themselves
+    k = clamp(Math.min(k, 2 + sw), 2, 30);
+    return { p: clamp(p, 0.01, 0.95), k, n: used };
+}
+
+/**
+ * 1.6.0: "did a reply arrive" events of the most similar other connections, each weighted by its similarity.
+ * Used for the shape over the day (which hours go badly) and for what is happening right now on the same model.
+ * Exported for testing.
+ */
+export function similarEvents(d, key, now, minSim = 0.15, maxKeys = 8) {
+    const keys = new Set();
+    for (const g of d.gens || []) if (!keyMatch(g.key, key)) keys.add(g.key);
+    for (const p of d.probes || []) if (!keyMatch(p.key, key)) keys.add(p.key);
+    const ranked = [...keys].map(k => ({ k, sim: connSimilarity(key, k) })).filter(x => x.sim >= minSim)
+        .sort((a, b) => b.sim - a.sim).slice(0, maxKeys);
+    const out = [];
+    for (const { k, sim } of ranked) {
+        for (const e of serverEvents(d, k, now)) {
+            if (e.src === 'ext') continue;
+            out.push({ ...e, bw: (e.bw ?? 1) * sim, sim, src: 'pool' });
+        }
+    }
+    return out.sort((a, b) => a.t - b.t);
+}
+
+/** Wilson score interval (Brown, Cai & DasGupta 2001) for a rate `p` backed by `n` (effective) records. */
+export function wilson(p, n, z = 1.28) {
+    if (p == null || !(n > 0)) return null;
+    const z2 = z * z;
+    const c = (p + z2 / (2 * n)) / (1 + z2 / n);
+    const h = z * Math.sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / (1 + z2 / n);
+    return { lo: clamp(c - h, 0, 1), hi: clamp(c + h, 0, 1) };
+}
+
+// ---------------------------------------------------------------- 1.6.0: does the prediction come true? (calibration)
+
+const sigmoid = x => 1 / (1 + Math.exp(-x));
+const logit = p => Math.log(clamp(p, 0.01, 0.99) / (1 - clamp(p, 0.01, 0.99)));
+
+/**
+ * Past "predicted chance of a reply" next to what happened, for generations that stored their prediction.
+ * y = 1 for a reply, 0 for none (partial failures in between). Exported for testing.
+ */
+export function calibrationPairs(d, now, days = 30) {
+    const out = [];
+    for (const g of d.gens || []) {
+        if (!Number.isFinite(g.pred) || g.stopped || g.t > now || now - g.t > days * DAY) continue;
+        const cls = g.masked && outcomeOf(g) === 'ok' ? 'masked' : outcomeOf(g);
+        const fail = FAIL_WEIGHT[cls];
+        if (fail == null) continue;
+        out.push({ p: g.pred, y: 1 - clamp(fail, 0, 1), t: g.t, key: g.key });
+    }
+    return out;
+}
+
+/**
+ * Online Platt scaling (Platt 1999; online form: Gupta & Ramdas 2023): fits P(reply) = sigmoid(a·logit(p) + b)
+ * on past predictions, with a ridge pull toward "no change" (a = 1, b = 0) so a handful of records cannot
+ * bend it far. Also returns Brier scores before/after and a reliability table. Exported for testing.
+ */
+export function fitCalibration(pairs, { lambda = 8, minPairs = 20 } = {}) {
+    const n = pairs.length;
+    const brier = (f) => n ? pairs.reduce((x, q) => x + (f(q.p) - q.y) ** 2, 0) / n : null;
+    const bins = [];
+    for (const [lo, hi] of [[0, 0.5], [0.5, 0.7], [0.7, 0.85], [0.85, 0.95], [0.95, 1.01]]) {
+        const inBin = pairs.filter(q => q.p >= lo && q.p < hi);
+        if (inBin.length) bins.push({ lo, hi: Math.min(hi, 1), n: inBin.length, pred: inBin.reduce((x, q) => x + q.p, 0) / inBin.length, real: inBin.reduce((x, q) => x + q.y, 0) / inBin.length });
+    }
+    const raw = brier(p => p);
+    if (n < minPairs) return { n, a: 1, b: 0, active: false, brierRaw: raw, brierCal: raw, bins };
+    let a = 1, b = 0;
+    for (let it = 0; it < 30; it++) {
+        // Newton step on: sum of cross-entropy + lambda/2 · ((a-1)² + b²)
+        let ga = lambda * (a - 1), gb = lambda * b, haa = lambda, hab = 0, hbb = lambda;
+        for (const q of pairs) {
+            const x = logit(q.p);
+            const s = sigmoid(a * x + b);
+            const r = s - q.y;
+            const w = s * (1 - s);
+            ga += r * x; gb += r;
+            haa += w * x * x; hab += w * x; hbb += w;
+        }
+        const det = haa * hbb - hab * hab;
+        if (!(Math.abs(det) > 1e-12)) break;
+        const da = (hbb * ga - hab * gb) / det;
+        const db = (haa * gb - hab * ga) / det;
+        a -= da; b -= db;
+        if (Math.abs(da) + Math.abs(db) < 1e-6) break;
+    }
+    a = clamp(a, 0.2, 3);
+    b = clamp(b, -3, 3);
+    const cal = p => sigmoid(a * logit(p) + b);
+    const brierCal = brier(cal);
+    // Only correct when it actually helps on these records
+    const active = brierCal < raw - 1e-4;
+    return { n, a, b, active, brierRaw: raw, brierCal: active ? brierCal : raw, bins };
+}
+
+export function applyCalibration(p, cal) {
+    if (p == null || !cal?.active) return p;
+    return sigmoid(cal.a * logit(p) + cal.b);
+}
+
 // ---------------------------------------------------------------- user ratings
 
 /** What the user tells us about a reply. */
@@ -720,8 +911,12 @@ export function outageState(events, now, { recoveryMin = {} } = {}) {
  * Chance that a request at time `t` gets no reply, learned from past events at similar hours.
  * Beta-smoothed toward this connection's overall failure rate. Exported for testing.
  */
-export function hourlyFailure(events, t, now, halfLifeDays) {
-    if (!events.length) return { p: null, neff: 0, quota: 0, overload: 0, hang: 0 };
+export function hourlyFailure(events, t, now, halfLifeDays, prior = null, poolEv = null) {
+    if (!events.length && !poolEv?.length) {
+        // 1.6.0: nothing of its own yet, but similar connections know something
+        if (prior?.n) return { p: prior.p, neff: 0, allW: 0, quota: 0, overload: 0, hang: 0, pooled: true };
+        return { p: null, neff: 0, allW: 0, quota: 0, overload: 0, hang: 0 };
+    }
     let all = 0;
     let allW = 0;
     for (const e of events) {
@@ -729,8 +924,10 @@ export function hourlyFailure(events, t, now, halfLifeDays) {
         all += w * e.fail;
         allW += w;
     }
-    // Overall rate for this connection, pulled toward a neutral 15% while there are only a few records
-    const base = (all + 2 * 0.15) / (allW + 2);
+    // Overall rate for this connection, pulled toward a prior while there are only a few records:
+    // a neutral 15%, or (1.6.0) what similar connections show
+    const pr = prior || { p: 0.15, k: 2 };
+    const base = (all + pr.k * pr.p) / (allW + pr.k);
     let sw = 0, sf = 0, sq = 0, so = 0, sh = 0;
     for (const e of events) {
         const w = decay(now - e.t, halfLifeDays) * hourKernel(e.t, t) * e.bw;
@@ -741,10 +938,32 @@ export function hourlyFailure(events, t, now, halfLifeDays) {
         if (e.cls === 'overload' || e.cls === 'network') so += w;
         if (e.cls === 'hang' || e.cls === 'empty' || e.cls === 'noreply') sh += w;
     }
-    const k = 2; // prior strength
+    let k = 2; // prior strength
+    let anchor = base;
+    // 1.6.0: borrow the shape over the day from similar connections (which hours go badly for this model),
+    // scaled to this connection's own level: own level, borrowed shape (shrunk toward flat when they know little)
+    if (poolEv?.length) {
+        let pw = 0, pf = 0, aw = 0, af = 0;
+        for (const e of poolEv) {
+            const w = decay(now - e.t, halfLifeDays) * e.bw;
+            aw += w; af += w * e.fail;
+            const wk = w * hourKernel(e.t, t);
+            pw += wk; pf += wk * e.fail;
+            if (e.cls === 'quota') sq += wk * 0.5;
+            if (e.cls === 'overload' || e.cls === 'network') so += wk * 0.5;
+        }
+        if (aw > 0) {
+            const pAll = (af + 2 * base) / (aw + 2);
+            const pHour = (pf + 2 * pAll) / (pw + 2);
+            anchor = clamp(base * clamp(pHour / Math.max(pAll, 0.01), 0.3, 4), 0.01, 0.95);
+            k = 2 + Math.min(pw, 10) * 0.2;
+        }
+    }
+    if (!events.length) return { p: anchor, neff: 0, allW: 0, quota: 0, overload: 0, hang: 0, pooled: true };
     return {
-        p: (sf + k * base) / (sw + k),
+        p: (sf + k * anchor) / (sw + k),
         neff: sw,
+        allW,
         quota: sw ? sq / sw : 0,
         overload: sw ? so / sw : 0,
         hang: sw ? sh / sw : 0,
@@ -752,7 +971,7 @@ export function hourlyFailure(events, t, now, halfLifeDays) {
 }
 
 /** What is happening right now: events of the last ~20 minutes, newest weigh most. */
-export function liveState(events, now) {
+export function liveState(events, now, poolEv = null) {
     let sw = 0;
     let sf = 0;
     let n = 0;
@@ -768,7 +987,18 @@ export function liveState(events, now) {
         recent.push(e);
         if (e.fail >= 1) lastFail = e;
     }
-    return { sw, sf, n, recent, lastFail };
+    // 1.6.0: the same model on another route failing right now says something too (half its similarity)
+    let poolN = 0, poolFails = 0;
+    for (const e of poolEv || []) {
+        const age = now - e.t;
+        if (age < 0 || age > 20 * MIN) continue;
+        const w = Math.pow(0.5, age / (8 * MIN)) * (e.sim ?? 0.3) * 0.5;
+        sw += w;
+        sf += w * e.fail;
+        poolN++;
+        if (e.fail >= 0.6) poolFails++;
+    }
+    return { sw, sf, n, recent, lastFail, poolN, poolFails };
 }
 
 /** Typical minutes from a quota/overload failure until the next success. */
@@ -798,7 +1028,8 @@ export function latencyRatio(d, key, now) {
     const baseList = ok.filter(g => now - g.t <= 14 * DAY && Number.isFinite(val(g)));
     const base = median(baseList.map(val));
     const kind = useTtft ? 'ttft' : 'ms';
-    return baseList.length >= 6 && med && base ? { ratio: med / base, ms: med, kind } : { ratio: null, ms: med, kind };
+    const n = recentList.length;
+    return baseList.length >= 6 && med && base ? { ratio: med / base, ms: med, kind, n } : { ratio: null, ms: med, kind, n };
 }
 
 /**
@@ -807,22 +1038,61 @@ export function latencyRatio(d, key, now) {
  * `anyKeyRatings`: use ratings from every connection (not enough of this connection's own yet).
  * Exported for testing.
  */
-export function qualityEvents(d, key, now, { autoBroken = true, anyKeyRatings = false } = {}) {
+export function qualityEvents(d, key, now, { autoBroken = true, anyKeyRatings = false, pooled = false } = {}) {
     const out = [];
     const rated = new Set();
+    const ownN = pooled ? (d.ratings || []).filter(r => QUALITY.includes(r.cat) && r.t <= now && keyMatch(r.key, key)).length : 0;
     for (const r of d.ratings || []) {
         if (!QUALITY.includes(r.cat) || r.t > now) continue;
-        if (!anyKeyRatings && !keyMatch(r.key, key)) continue;
-        out.push({ t: r.t, cat: r.cat, w: r.migrated ? 0.6 : 1, src: 'rating' });
-        if (r.genT) rated.add(r.genT);
+        const own = keyMatch(r.key, key);
+        let w = r.migrated ? 0.6 : 1;
+        if (!own) {
+            // 1.6.0: other connections count by how similar they are (same model elsewhere a lot, unrelated models little),
+            // and less once this connection has enough ratings of its own
+            if (pooled) {
+                const sim = connSimilarity(key, r.key);
+                if (sim < MIN_POOL_SIM) continue;
+                w *= sim * (ownN >= 20 ? 0.3 : 1);
+            }
+            else if (!anyKeyRatings) continue;
+        }
+        if (w <= 0) continue;
+        out.push({ t: r.t, cat: r.cat, w, src: own ? 'rating' : 'pool' });
+        if (r.genT && own) rated.add(r.genT);
     }
     if (autoBroken) {
+        const trust = autoBrokenTrust(d, now);
         for (const g of d.gens) {
             if (!g.sus || g.stopped || g.t > now || rated.has(g.t) || !keyMatch(g.key, key)) continue;
-            out.push({ t: g.t, cat: 'broken', w: 0.35, src: 'auto', why: g.sus });
+            const w = trust[reasonKey(g.sus)] ?? AUTO_BROKEN_WEIGHT;
+            if (w > 0.01) out.push({ t: g.t, cat: 'broken', w, src: 'auto', why: g.sus });
         }
     }
     return out.sort((a, b) => a.t - b.t);
+}
+
+const AUTO_BROKEN_WEIGHT = 0.35;
+const reasonKey = (why) => String(why || '').replace(/\s+/g, '');
+
+/**
+ * 1.6.0: how much each kind of "looked broken" hint deserves, learned from the replies the user rated anyway.
+ * If the user keeps rating "too short" replies as good, that hint stops counting. Starts at 0.35 (no ratings),
+ * goes from ~0 (always rated fine) to 0.7 (always rated broken). Exported for testing.
+ */
+export function autoBrokenTrust(d, now) {
+    const byGen = new Map();
+    for (const r of d.ratings || []) if (r.genT && QUALITY.includes(r.cat) && r.t <= now) byGen.set(r.genT, r.cat);
+    const stat = {};
+    for (const g of d.gens || []) {
+        if (!g.sus || !byGen.has(g.t)) continue;
+        const k = reasonKey(g.sus);
+        const s = stat[k] || (stat[k] = { n: 0, hit: 0 });
+        s.n++;
+        if (byGen.get(g.t) === 'broken') s.hit++;
+    }
+    const out = {};
+    for (const [k, s] of Object.entries(stat)) out[k] = 2 * AUTO_BROKEN_WEIGHT * (s.hit + 0.5) / (s.n + 1);
+    return out;
 }
 
 /**
@@ -874,6 +1144,22 @@ export function labelFor(score) {
     return { text: '매우 나쁨', cls: 'sp-awful' };
 }
 
+/**
+ * 1.6.0: why the overall verdict is what it is. The verdict mixes "a reply comes" with "the reply is good",
+ * so a high reply chance can still read "bad" when replies tend to be broken; say which one it is.
+ */
+export function labelWhy(pReply, quality, lat) {
+    if (pReply == null) return '';
+    const d = quality?.dist;
+    const parts = [];
+    if (pReply < 0.7) parts.push('답장이 잘 안 와요');
+    if (d && quality.rated && d.broken >= 0.3) parts.push('캐붕이 잦아요');
+    else if (d && quality.rated && d.dull >= 0.45) parts.push('노잼이 잦아요');
+    if (lat?.ratio >= 2) parts.push('느려요');
+    if (!parts.length && pReply >= 0.85 && d && d.good >= 0.5) parts.push('잘 오고 질도 괜찮아요');
+    return parts.join(' · ');
+}
+
 /** The main worry about reply quality, if any. */
 export function qualityMood(dist, rated) {
     if (!dist) return null;
@@ -906,7 +1192,7 @@ export function relayNotes(d, key, now) {
             else {
                 const start = relay.region || h.regions?.[0] || '';
                 notes.push(`중계 상태: 구글 키 ${h.googleKeys ?? '-'}개${h.studioKeys ? ` + AI Studio 키 ${h.studioKeys}개` : ''}`
-                    + `${h.regions?.length ? ` · 막히면 지역 ${h.regions.length}곳을 돌아요${start ? ` (${regionLabel(relay.kind, start)}부터)` : ''}` : ''}`);
+                    + `${h.regions?.length ? ` · 막히면 지역 ${h.regions.length}곳을 돌아요${start ? `, ${regionLabel(relay.kind, start)}부터` : ''}` : ''}`);
             }
         }
     }
@@ -929,13 +1215,17 @@ export function relayNotes(d, key, now) {
 export function predict(d, settings, key, now) {
     const hl = settings.halfLifeDays || 21;
     const ev = serverEvents(d, key, now);
-    const live = liveState(ev, now);
-    const hour = hourlyFailure(ev, now, now, hl);
+    // 1.6.0: similar connections (same model elsewhere, same relay, same family) fill in while this one has few records
+    const pooled = settings.pooling !== false && settings.perConnection !== false;
+    const prior = pooled ? pooledPrior(d, key, now, hl) : null;
+    const poolEv = pooled ? similarEvents(d, key, now) : null;
+    const live = liveState(ev, now, poolEv);
+    const hour = hourlyFailure(ev, now, now, hl, prior, poolEv);
     const lat = latencyRatio(d, key, now);
-    // Quality: this connection's own ratings once there are a few, everyone's before that
+    // Quality: this connection's own ratings, plus similar connections' (1.6.0) or everyone's (per-connection off)
     const ownRatings = d.ratings.filter(r => QUALITY.includes(r.cat) && keyMatch(r.key, key)).length;
     const anyKeyRatings = !settings.perConnection || ownRatings < 5;
-    const qev = qualityEvents(d, key, now, { autoBroken: settings.autoBroken !== false, anyKeyRatings });
+    const qev = qualityEvents(d, key, now, { autoBroken: settings.autoBroken !== false, anyKeyRatings, pooled });
     const quality = qualityAt(qev, now, now, hl);
     const reasons = [];
 
@@ -961,7 +1251,21 @@ export function predict(d, settings, key, now) {
     // My own key's limit (not the server): the latest result of this connection, nothing went through since
     const lastOwn = d.gens.filter(g => keyMatch(g.key, key) && !g.stopped && g.t <= now).at(-1);
     const limit = lastOwn && outcomeOf(lastOwn) === 'limit' && now - lastOwn.t < 24 * HOUR ? lastOwn : null;
-    const pReply = pFail == null ? null : 1 - pFail;
+    // 1.6.0: first token much slower than usual = requests are queueing at the server, which tends to come
+    // before 429/5xx (time to first token = queue wait + prefill). Raise the odds of no reply a little.
+    const slowWarn = settings.ttftWarn !== false && lat.kind === 'ttft' && lat.ratio >= 2 && lat.n >= 2 && !outage?.active;
+    if (slowWarn && pFail != null) {
+        const f = Math.min(1 + 0.5 * Math.log2(lat.ratio), 2);
+        const odds = pFail / Math.max(1e-6, 1 - pFail) * f;
+        pFail = odds / (1 + odds);
+    }
+    const pRaw = pFail == null ? null : 1 - pFail;
+    // 1.6.0: correct with how past predictions turned out (only when that made them more accurate)
+    const cal = settings.calibrate !== false ? fitCalibration(calibrationPairs(d, now)) : null;
+    const pReply = applyCalibration(pRaw, cal);
+    // How sure: records behind the number -> a range (80%)
+    const nEff = clamp(live.sw + (hour.neff || 0) + Math.min(hour.allW || 0, 20) * 0.25 + (prior?.n ? prior.k : 0) + (ext ? 2 : 0), 0.5, 200);
+    const range = pReply == null ? null : wilson(pReply, nEff);
     const score = pReply == null ? null : scoreFrom(pReply, quality.dist, lat.ratio);
     const pGood = pReply == null ? null : pReply * quality.dist.good;
 
@@ -971,14 +1275,24 @@ export function predict(d, settings, key, now) {
         const parts = Object.entries(counts).map(([c, n]) => `${c === 'noreply' ? '내 평가 "안 옴"' : (CLASS_LABEL[c] || c)} ${n}`);
         reasons.push(`최근 20분: ${parts.join(', ')}`);
     }
+    if (live.poolFails) reasons.push(`최근 20분 같은 모델의 다른 경로(지역·중계)에서 실패 ${live.poolFails}번 · 조금 반영했어요`);
     if (lat.ms && lat.ratio) reasons.push(`${lat.kind === 'ttft' ? '첫 글자까지' : '응답'} ${fmtMs(lat.ms)} (평소의 ${lat.ratio.toFixed(1)}배)`);
-    if (hour.neff >= 0.5) {
+    if (slowWarn) reasons.push(`첫 글자가 평소의 ${lat.ratio.toFixed(1)}배 느려요. 서버에 요청이 밀리는 중일 수 있어서 실패 가능성을 조금 올렸어요`);
+    if (hour.p != null && (hour.neff >= 0.5 || hour.pooled || prior?.n)) {
         const why = hour.quota >= 0.15 ? ' · 이 시간엔 429가 잦아요' : hour.overload >= 0.15 ? ' · 이 시간엔 과부하가 잦아요' : hour.hang >= 0.15 ? ' · 이 시간엔 빈 답장·무한 대기가 잦아요' : '';
-        reasons.push(`이 시간대 평소 답장 올 확률 ${pct(1 - hour.p)} (기록 ${Math.round(hour.neff * 10) / 10}건 분량)${why}`);
+        const own = Math.round((hour.allW || 0) * 10) / 10;
+        const src = hour.pooled ? `이 연결 기록이 없어 비슷한 연결 ${prior.n}곳으로 추정`
+            : prior?.n && own < 15 ? `이 연결 기록 ${own}건 + 비슷한 연결 ${prior.n}곳 참고`
+                : `이 시간대 기록 ${Math.round(hour.neff * 10) / 10}건 분량`;
+        reasons.push(`이 시간대 평소 답장 올 확률 ${pct(1 - hour.p)} (${src})${why}`);
     }
     if (quality.rated) {
         const q = quality.dist;
-        reasons.push(`답장 질 예상: 좋음 ${pct(q.good)} · 노잼 ${pct(q.dull)} · 캐붕 ${pct(q.broken)}${anyKeyRatings && settings.perConnection ? ' (이 연결 평가가 적어 전체 평가 참고)' : ''}`);
+        const ownQ = qev.filter(e => e.src === 'rating').length;
+        const autoQ = qev.filter(e => e.src === 'auto').length;
+        const poolQ = qev.filter(e => e.src === 'pool').length;
+        const from = [ownQ ? `이 연결 평가 ${ownQ}개` : '', poolQ ? `비슷한 연결 평가 ${poolQ}개(비슷한 만큼만)` : '', autoQ ? `자동 감지 ${autoQ}건` : ''].filter(Boolean).join(' · ');
+        reasons.push(`답장 질 예상: 좋음 ${pct(q.good)} · 노잼 ${pct(q.dull)} · 캐붕 ${pct(q.broken)}${from ? ` (${from})` : ''}${!pooled && anyKeyRatings && settings.perConnection ? ' (이 연결 평가가 적어 전체 평가 참고)' : ''}`);
     } else {
         reasons.push('답장 질은 아직 평가가 없어 기본값으로 계산 중이에요');
     }
@@ -1015,8 +1329,12 @@ export function predict(d, settings, key, now) {
         reasons.push((m != null ? `${CLASS_LABEL[live.lastFail.cls]}: 보통 ${Math.max(1, Math.round(m))}분 뒤 회복돼요` : `${CLASS_LABEL[live.lastFail.cls]} 발생 중`) + ra);
     }
 
-    const evidence = hour.neff + Math.min(live.n, 4) + Math.min(quality.neff, 3);
-    const confidence = score == null ? '없음' : evidence >= 8 ? '높음' : evidence >= 3 ? '보통' : '낮음';
+    if (cal?.active && pRaw != null && Math.abs(pReply - pRaw) >= 0.02) {
+        reasons.push(`지난 예측 ${cal.n}번을 실제 결과와 맞춰 보니 ${pReply < pRaw ? '조금 낙관적' : '조금 비관적'}이었어요: ${pct(pRaw)} → ${pct(pReply)}로 보정했어요`);
+    }
+    // 1.6.0: how sure = how wide the range of the reply chance is (it was counting quality ratings before)
+    const width = range ? range.hi - range.lo : 1;
+    const confidence = score == null ? '없음' : width <= 0.15 ? '높음' : width <= 0.3 ? '보통' : '낮음';
 
     const forecast = [];
     const startHour = new Date(now);
@@ -1024,9 +1342,9 @@ export function predict(d, settings, key, now) {
     const incLam = weibullScaleMin('overload', recoveryMin.overload);
     for (let i = 1; i <= 24; i++) {
         const t = startHour.getTime() + i * HOUR;
-        const h = hourlyFailure(ev, t, now, hl);
+        const h = hourlyFailure(ev, t, now, hl, prior, poolEv);
         const q = qualityAt(qev, t, now, hl);
-        const known = h.p != null && h.neff >= 0.3;
+        const known = h.p != null && (h.neff >= 0.3 || (poolEv?.length > 0 && (h.allW || 0) + (prior?.n || 0) > 0));
         let hp = h.p;
         // An ongoing outage or incident fades out along its recovery curve over the next hours
         if (known && outage?.active) {
@@ -1037,7 +1355,7 @@ export function predict(d, settings, key, now) {
             const still = clamp(weibullSurv((t - incident.beginT) / MIN, incLam) / weibullSurv((now - incident.beginT) / MIN, incLam), 0, 1);
             hp = 1 - (1 - hp) * (1 - incident.weight * still);
         }
-        const reply = known ? 1 - hp : null;
+        const reply = known ? applyCalibration(1 - hp, cal) : null;
         forecast.push({
             t, reply, dist: q.dist, qneff: q.neff, neff: h.neff, quota: h.quota, overload: h.overload, hang: h.hang,
             score: known ? scoreFrom(reply, q.dist, null) : null,
@@ -1046,8 +1364,8 @@ export function predict(d, settings, key, now) {
     }
 
     return {
-        score, pReply, pGood, quality, mood: qualityMood(quality.dist, quality.rated),
-        label: labelFor(score), confidence, reasons, forecast, recovery, lat,
+        score, pReply, pRaw, range, cal, prior, slowWarn, pGood, quality, mood: qualityMood(quality.dist, quality.rated),
+        label: labelFor(score), labelWhy: labelWhy(pReply, quality, lat), confidence, reasons, forecast, recovery, lat,
         outage: outage?.active ? outage : null, ext, incident, limit, pFailCalm, relay: relayInfo,
         events: ev.length, qualityEvents: qev.length,
     };
@@ -1063,6 +1381,15 @@ function onGenStarted(type, _params, dryRun) {
     // A previous generation that never reported its end gets closed here
     if (pending) finalize();
     pending = { t: Date.now(), t0: performance.now(), key: connKey(), type, ttft: null, got: false, empty: false, text: '', mesDate: null, error: false, errText: '', apiError: false, stopped: false, stoppedAt: null };
+    // 1.6.0: what we predicted right before sending (uncorrected), to check later how right it was
+    // (computed right after, so sending is not held up; only records from before this generation count)
+    const p = pending;
+    setTimeout(() => {
+        try {
+            const pr = predict(data, getSettings(), p.key, p.t - 1).pRaw;
+            if (pr != null) p.pred = Math.round(pr * 1000) / 1000;
+        } catch { /* prediction is optional here */ }
+    }, 0);
 }
 
 function onToken() {
@@ -1126,6 +1453,7 @@ function finalize() {
         ms: Math.round(p.end - p.t0), ttft: p.ttft != null ? Math.round(p.ttft) : null,
     };
     if (p.mesDate != null) rec.mesDate = String(p.mesDate);
+    if (Number.isFinite(p.pred)) rec.pred = p.pred;
     const ra = p.errText ? retryAfterSec(p.errText) : null;
     if (ra) rec.retryAfter = ra;
     if (cls === 'ok' && !stopped) {
@@ -1383,14 +1711,14 @@ function explainFetchError(err) {
     if (/proxy is disabled/i.test(m)) return '실리태번 CORS 프록시가 꺼져 있어요 (config.yaml enableCorsProxy)';
     if (/HTTP 40[13]/.test(m)) return `접근 거부 (${m}) — 키가 필요한 주소일 수 있어요`;
     if (/HTTP \d+/.test(m)) return `서버 응답 ${m}`;
-    if (/abort/i.test(m)) return '시간 초과 (10초)';
+    if (/abort|timeout/i.test(m)) return `시간 초과 (${Math.round((err?.timeoutMs || 10_000) / 1000)}초) — 인터넷이 느리거나 화면이 꺼져 있었을 수 있어요. 다음 확인 때 다시 불러와요`;
     if (err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(m)) return '브라우저가 막았어요 (CORS) 또는 연결 실패';
     return m.slice(0, 120);
 }
 
-async function fetchJson(url, sameOrigin = false) {
+async function fetchJson(url, sameOrigin = false, timeoutMs = 10_000) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 10_000);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
         const opts = { cache: 'no-store', signal: ctrl.signal, headers: { Accept: 'application/json' } };
         if (!sameOrigin) opts.credentials = 'omit';
@@ -1400,6 +1728,9 @@ async function fetchJson(url, sameOrigin = false) {
             throw new Error(/proxy is disabled/i.test(body) ? 'CORS proxy is disabled' : `HTTP ${res.status}`);
         }
         return await res.json();
+    } catch (err) {
+        if (ctrl.signal.aborted && err && typeof err === 'object') try { err.timeoutMs = timeoutMs; } catch { /* frozen */ }
+        throw err;
     } finally {
         clearTimeout(timer);
     }
@@ -1409,11 +1740,11 @@ async function fetchJson(url, sameOrigin = false) {
  * Public status: straight from the browser first; if the browser blocks it and the user allowed it,
  * through SillyTavern's own CORS proxy (/proxy/<url>, needs enableCorsProxy in config.yaml).
  */
-async function fetchPublic(urls, s) {
+async function fetchPublic(urls, s, timeoutMs = 10_000) {
     let lastErr = null;
     for (const url of urls) {
         try {
-            return { json: await fetchJson(url), via: 'direct', url };
+            return { json: await fetchJson(url, false, timeoutMs), via: 'direct', url };
         } catch (err) {
             lastErr = err;
         }
@@ -1421,7 +1752,7 @@ async function fetchPublic(urls, s) {
     if (s.extUseProxy) {
         for (const url of urls) {
             try {
-                return { json: await fetchJson(`/proxy/${url}`, true), via: 'proxy', url };
+                return { json: await fetchJson(`/proxy/${url}`, true, timeoutMs), via: 'proxy', url };
             } catch (err) {
                 lastErr = err;
             }
@@ -1436,6 +1767,8 @@ let extRunning = false;
 async function runExternal({ manual = false } = {}) {
     const s = getSettings();
     if (extRunning || (!s.extStatus && !manual)) return null;
+    // 1.6.0: a phone pauses background tabs mid-download, which used to end as a 10 s time-out
+    if (!manual && typeof document !== 'undefined' && document.visibilityState === 'hidden') return null;
     extRunning = true;
     const key = connKey();
     const now = Date.now();
@@ -1458,7 +1791,7 @@ async function runExternal({ manual = false } = {}) {
         } else if (usesGoogle(key)) {
             result.kind = 'google';
             try {
-                const { json, via } = await fetchPublic([GOOGLE_INCIDENTS_URL], s);
+                const { json, via } = await fetchPublic([GOOGLE_INCIDENTS_URL], s, 30_000);
                 data.ext.google = { t: now, via, incidents: compactIncidents(json, now), err: null };
                 Object.assign(result, { ok: true, via });
             } catch (err) {
@@ -1496,11 +1829,13 @@ function extStatusText(key = connKey()) {
     if (usesGoogle(key)) {
         const g = data.ext.google;
         if (!g) return s.extStatus ? 'Google Cloud: 아직 안 불러왔어요' : 'Google Cloud: 꺼져 있어요';
-        if (g.err && (!g.t || (g.errAt || 0) >= g.t)) return `Google Cloud: 못 불러왔어요 — ${g.err}${/CORS/.test(g.err) ? proxyHint : ''}`;
+        const failed = g.err && (!g.t || (g.errAt || 0) >= g.t);
+        if (failed && !g.t) return `Google Cloud: 못 불러왔어요 — ${g.err}${/CORS/.test(g.err) ? proxyHint : ''}`;
         const now = Date.now();
         const open = (g.incidents || []).filter(i => !i.end || Date.parse(i.end) > now).length;
         const when = new Date(g.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        return `Google Cloud: ${when} 불러옴 (${g.via === 'proxy' ? '프록시' : '브라우저'}) · 진행 중인 Gemini·Vertex 장애 ${open}건`;
+        // 1.6.0: a failed refresh keeps showing what the last good one found
+        return `Google Cloud: ${when} 불러옴 (${g.via === 'proxy' ? '프록시' : '브라우저'}) · 진행 중인 Gemini·Vertex 장애 ${open}건${failed ? ` · 방금 다시 불러오기는 실패: ${g.err}` : ''}`;
     }
     return '지금 연결은 공개 상태 정보가 없어요 (NanoGPT, Vertex AI, Gemini 중계만 지원)';
 }
@@ -1868,8 +2203,8 @@ function refreshBadge() {
     // Worry first: my key's limit, then an outage (mine or announced), then reply quality
     const flag = p.limit ? '🔒' : (p.outage || p.incident) ? '⚠️' : p.relay?.problem ? '🔧' : p.mood?.emoji || '';
     el.innerHTML = `<span class="sp-dot"></span>${p.pReply == null ? '?' : pct(p.pReply)}${flag ? `<span class="sp-mood">${flag}</span>` : ''}`;
-    el.title = `지금 보내면 답장이 올 가능성 ${p.pReply == null ? '-' : pct(p.pReply)}`
-        + `${p.pGood == null ? '' : ` · 좋은 답장일 가능성 ${pct(p.pGood)}`} · ${p.label.text} (신뢰도 ${p.confidence})\n${p.reasons.join('\n')}\n클릭하면 자세히`;
+    el.title = `지금 보내면 답장이 올 확률 ${p.pReply == null ? '-' : pct(p.pReply)}${p.range ? ` (${Math.round(p.range.lo * 100)}~${Math.round(p.range.hi * 100)}%)` : ''}`
+        + `${p.pGood == null ? '' : ` · 좋은 답장일 확률 ${pct(p.pGood)}`} · 종합 ${p.label.text}${p.labelWhy ? ` (${p.labelWhy})` : ''} · 신뢰도 ${p.confidence}\n${p.reasons.join('\n')}\n클릭하면 자세히`;
 }
 
 function statsTable(now) {
@@ -1963,7 +2298,7 @@ function forecastHtml(p) {
             ${mood && mood.key !== 'good' ? `<div class="sp-bar-mood">${mood.emoji}</div>` : ''}
             <div class="sp-bar ${lab.cls}" style="height:${height}%"></div><div class="sp-bar-h">${h % 3 === 0 ? h : ''}</div></div>`;
     }).join('');
-    const known = p.forecast.filter(f => f.reply != null && f.neff >= 1);
+    const known = p.forecast.filter(f => f.reply != null);
     let tip = '생성하거나 API 측정이 쌓이면 시간대별 예측이 나와요. 답장 질(캐붕·노잼)은 평가가 쌓이면 반영돼요.';
     if (known.length >= 3) {
         const best = [...known].sort((a, b) => b.score - a.score).slice(0, 3).map(f => `${new Date(f.t).getHours()}시`);
@@ -1975,6 +2310,20 @@ function forecastHtml(p) {
         tip = `잘 될 것 같은 시간: <b>${best.join(', ')}</b>${worstWhy ? ` · 피하면 좋은 시간: <b>${new Date(worst.t).getHours()}시</b> (${worstWhy})` : ''}`;
     }
     return `<div class="sp-forecast">${bars}</div><div class="sp-tip">${tip}</div>`;
+}
+
+/** 1.6.0: past predictions next to what happened (all connections, 30 days). */
+function calibrationHtml(p, now) {
+    const pairs = calibrationPairs(data, now);
+    if (!getSettings().calibrate) return '<p class="sp-muted">설정에서 "지난 예측으로 스스로 보정"이 꺼져 있어요.</p>';
+    if (pairs.length < 5) return `<p class="sp-muted">1.6.0부터 보내기 직전 예측을 같이 기록해요. 생성이 20번쯤 쌓이면 예측이 실제로 맞았는지 보여 주고, 틀린 만큼 스스로 보정해요. (지금 ${pairs.length}번)</p>`;
+    const cal = p.cal || fitCalibration(pairs);
+    const rows = cal.bins.map(b => `<tr><td>${Math.round(b.lo * 100)}~${Math.min(100, Math.round(b.hi * 100))}%</td><td>${b.n}</td><td>${pct(b.pred)}</td><td>${pct(b.real)}</td></tr>`).join('');
+    const brier = cal.brierRaw != null ? `틀린 정도(브라이어 점수, 0이 완벽·0.25가 동전 던지기) ${cal.brierRaw.toFixed(3)}${cal.active ? ` → 보정 후 ${cal.brierCal.toFixed(3)}` : ''}` : '';
+    const state = cal.n < 20 ? `기록이 ${cal.n}번이라 아직 보정하지 않아요 (20번부터).`
+        : cal.active ? '지난 결과에 맞춰 확률을 보정하고 있어요.' : '보정해도 더 나아지지 않아서 그대로 써요.';
+    return `<table class="sp-table"><tr><th>예측했던 확률</th><th>횟수</th><th>예측 평균</th><th>실제로 온 비율</th></tr>${rows}</table>
+        <p class="sp-muted">${state} ${brier}</p>`;
 }
 
 function heatmapHtml(now, s, key) {
@@ -2102,7 +2451,10 @@ async function renderDashboard() {
         <h3>서버 상태 예측</h3>
         <div class="sp-now ${p.label.cls}">
             <div class="sp-now-score">${p.pReply == null ? '?' : Math.round(p.pReply * 100)}<small>%</small></div>
-            <div><b>지금 보내면 답장이 올 가능성</b> · ${p.label.text}${p.pGood == null ? '' : ` · 좋은 답장일 가능성 ${pct(p.pGood)}`}${p.mood ? ` ${p.mood.emoji}` : ''}<br><small>신뢰도 ${p.confidence} · ${esc(prettyKey(key))}</small></div>
+            <div class="sp-now-text"><b>지금 보내면 답장이 올 확률</b>${p.range ? ` <span class="sp-range">(${Math.round(p.range.lo * 100)}~${Math.round(p.range.hi * 100)}%)</span>` : ''}
+                ${p.pGood == null ? '' : `<br>좋은 답장일 확률 <b>${pct(p.pGood)}</b>${p.mood && (p.mood.key !== 'good' || p.pGood >= 0.5) ? ` ${p.mood.emoji}` : ''}`}
+                ${p.score == null ? '' : `<br>종합 <b>${esc(p.label.text)}</b>${p.labelWhy ? ` — ${esc(p.labelWhy)}` : ''}`}
+                <br><small>신뢰도 ${p.confidence} · ${esc(prettyKey(key))}</small></div>
         </div>
         ${qualityNowHtml(p)}
         <ul class="sp-reasons">${p.reasons.map(r => `<li>${esc(r)}</li>`).join('') || '<li>아직 데이터가 없어요. 몇 번 생성하면 바로 예측이 시작돼요.</li>'}</ul>
@@ -2111,6 +2463,8 @@ async function renderDashboard() {
         ${relayDashHtml(p.relay, now)}
         <h4>앞으로 24시간</h4>
         ${forecastHtml(p)}
+        <h4>예측이 얼마나 맞았나</h4>
+        ${calibrationHtml(p, now)}
         <h4>요일·시간별 답장 올 확률</h4>
         ${heatmapHtml(now, s, key)}
         <h4>내 평가 (연결별)</h4>
@@ -2152,6 +2506,12 @@ function createSettingsUI() {
                 <small>배지가 눌리지 않거나 다른 버튼과 겹치면 위치를 바꿔 보세요. 마술봉(확장) 메뉴의 "서버 상태"로도 열 수 있어요.</small>
                 <label class="checkbox_label"><input id="sp_per_conn" type="checkbox" /><span>연결(모델)별로 따로 예측</span></label>
                 <small>Vertex AI 는 리전별, NanoGPT 는 프로바이더별로 따로 기록해요.</small>
+                <label class="checkbox_label"><input id="sp_pooling" type="checkbox" /><span>기록이 적은 연결은 비슷한 연결 기록도 참고</span></label>
+                <small>새 모델·새 중계처럼 기록이 거의 없을 때, 같은 모델의 다른 지역·같은 중계의 다른 모델·같은 계열 모델 기록을 비슷한 만큼만 빌려 와요. 이 연결 기록이 쌓일수록 빌려 오는 비중은 줄어요.</small>
+                <label class="checkbox_label"><input id="sp_calibrate" type="checkbox" /><span>지난 예측으로 스스로 보정</span></label>
+                <small>보내기 직전의 예측과 실제 결과를 같이 기록해 두고, 20번 넘게 쌓이면 늘 낙관적이거나 비관적이었던 만큼 확률을 바로잡아요. 바로잡아서 더 정확해질 때만 써요.</small>
+                <label class="checkbox_label"><input id="sp_ttft_warn" type="checkbox" /><span>첫 글자가 평소보다 2배 넘게 느리면 미리 경고</span></label>
+                <small>서버에 요청이 밀리면 429·과부하가 나기 전에 첫 글자부터 느려지는 경우가 많아요. 이때 실패 가능성을 조금 올려 보여 줘요.</small>
                 <label class="checkbox_label"><input id="sp_mes_btn" type="checkbox" /><span>메시지마다 평가 단추(<i class="fa-solid fa-heart-pulse"></i>) 표시</span></label>
                 <small>AI 메시지의 연필 옆 단추를 누르면 그 답장을 💥 캐붕·고장 / 😐 노잼 / 😊 좋음 으로 평가해요. 같은 답장을 다시 누르면 평가가 바뀌어요. "안 옴"은 배지를 눌러 대시보드에서 남겨요.</small>
                 <label class="checkbox_label"><input id="sp_auto_ask" type="checkbox" /><span>답장이 오면 평가 창 자동으로 띄우기</span></label>
@@ -2165,7 +2525,7 @@ function createSettingsUI() {
                 <input id="sp_hang" class="text_pole" type="number" min="5" max="600" step="5" />
                 <small>아무 글자도 안 온 채로 이만큼 기다리다 멈추면 "답장 안 옴"으로 기록해요.</small>
                 <label class="checkbox_label"><input id="sp_auto_broken" type="checkbox" /><span>망가진 답장 자동 감지 (반복, 깨진 글자, 다른 언어 섞임, 너무 짧게 끊김)</span></label>
-                <small>약한 단서로만 써요. 직접 평가가 있으면 평가가 우선이에요.</small>
+                <small>약한 단서로만 써요. 직접 평가가 있으면 평가가 우선이에요. 자동 감지된 답장에 직접 평가를 남기면, 자주 틀리는 감지 종류는 점점 덜 반영해요.</small>
                 <label for="sp_probe_int">API 직접 측정 간격(분, 0 = 끔)</label>
                 <input id="sp_probe_int" class="text_pole" type="number" min="0" max="1440" step="5" />
                 <label for="sp_probe_profile">측정에 쓸 연결</label>
@@ -2233,6 +2593,9 @@ function createSettingsUI() {
     bindCheck('sp_badge_toggle', 'showBadge', refreshBadge);
     bindCheck('sp_per_conn', 'perConnection', refreshBadge);
     bindCheck('sp_auto_broken', 'autoBroken', refreshBadge);
+    bindCheck('sp_pooling', 'pooling', refreshBadge);
+    bindCheck('sp_calibrate', 'calibrate', refreshBadge);
+    bindCheck('sp_ttft_warn', 'ttftWarn', refreshBadge);
     $('sp_badge_pos').value = s.badgePos || 'top-right';
     $('sp_badge_pos').addEventListener('change', () => { s.badgePos = $('sp_badge_pos').value; saveSettingsDebounced(); refreshBadge(); });
     bindCheck('sp_ping_st', 'pingSillyTavern');

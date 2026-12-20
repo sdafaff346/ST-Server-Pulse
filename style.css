@@ -128,3 +128,21 @@ body.sp-mes-rate-off .sp_mes_rate,
 .sp-f-masked { background: #8a7a2b; }
 .sp-dash h4 .sp-ext-btn { display: inline-flex; font-size: 0.75em; padding: 1px 8px; margin: 0 0 0 8px; vertical-align: middle; }
 #sp_ext_status { margin-left: 6px; opacity: 0.8; }
+
+/* 1.6.0: the big number never splits ("8" / "9%") and header buttons never stack one letter per line */
+.sp-now-score { flex: 0 0 auto; white-space: nowrap; line-height: 1; min-width: 2.6em; text-align: center; }
+.sp-now-text { flex: 1 1 auto; min-width: 0; line-height: 1.45; }
+.sp-range { opacity: 0.75; font-size: 0.9em; white-space: nowrap; }
+.sp-dash h4 { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.sp-dash h4 .sp-ext-btn,
+.sp-dash h4 .sp-probe-btn { flex: 0 0 auto; width: auto; white-space: nowrap; writing-mode: horizontal-tb; margin: 0; }
+@media (max-width: 500px) {
+    .sp-now { gap: 10px; padding: 10px; }
+    .sp-now-score { font-size: 1.9em; }
+}
+/* 1.6.0: wide tables scroll sideways on phones instead of breaking headers one letter per line */
+@media (max-width: 500px) {
+    .sp-dash .sp-table { display: block; overflow-x: auto; max-width: 100%; }
+    .sp-dash .sp-table th { white-space: nowrap; }
+    .sp-dash .sp-table td:first-child { min-width: 10em; word-break: keep-all; overflow-wrap: anywhere; }
+}
