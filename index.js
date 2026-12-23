@@ -55,6 +55,8 @@ const defaultSettings = Object.freeze({
     pooling: true,
     calibrate: true,
     ttftWarn: true,
+    // 1.7.0: several small predictors compete; the ones that were right on this connection's own records count more
+    blend: true,
 });
 
 // ---------------------------------------------------------------- settings & data
@@ -91,9 +93,33 @@ export function migrateData(d) {
     // 1.5.2: what each relay's /health said last
     if (!d.relays || typeof d.relays !== 'object' || Array.isArray(d.relays)) d.relays = {};
     migrateRatings(d.ratings);
+    repairGens(d);
+    return d;
+}
+
+/**
+ * 1.7.0: two kinds of records from older versions said the wrong thing (checked against SillyTavern 1.19.1).
+ * 1) A slash command typed into the message box starts a "generation" that never sends anything. It was closed
+ *    when the next one began and counted as an empty reply. Sign: nothing arrived, no error, and it "ended" at
+ *    the very moment the next record starts.
+ * 2) When the connection broke before the first letter, the "..." placeholder was taken for a real reply.
+ * Nothing is deleted: 1) is marked `ghost` and skipped, 2) becomes a lost connection. Exported for testing.
+ */
+export function repairGens(d) {
+    if (d.repaired170) return d;
+    const streams = new Set(d.gens.filter(g => g.ttft != null).map(g => g.key));
+    for (let i = 0; i < d.gens.length; i++) {
+        const g = d.gens[i];
+        const next = d.gens[i + 1];
+        if (g.cls === 'empty' && !g.err && g.mesDate == null && g.ttft == null && next && Math.abs(next.t - (g.t + g.ms)) <= 60) g.ghost = true;
+        else if (g.cls === 'ok' && !g.stopped && g.len === 3 && g.ttft == null && streams.has(g.key)
+            && !d.ratings.some(r => r.genT === g.t)) { g.cls = 'network'; g.ok = false; }
+    }
+    d.repaired170 = true;
     return d;
 }
 let saveTimer = null;
+const LOST_KEY = 'server_pulse_lost_gen';
 
 async function loadData() {
     try {
@@ -103,6 +129,19 @@ async function loadData() {
     } catch (err) {
         console.warn(LOG, 'load failed', err);
     }
+    takeLostGen();
+}
+
+/** 1.7.0: a wait that ended with a page reload is saved in localStorage (see onPageHide); pick it up here. */
+function takeLostGen() {
+    try {
+        const rec = JSON.parse(localStorage.getItem(LOST_KEY) || 'null');
+        localStorage.removeItem(LOST_KEY);
+        if (!rec || !Number.isFinite(rec.t) || !rec.key || data.gens.some(g => g.t === rec.t)) return;
+        data.gens.push(rec);
+        data.gens.sort((a, b) => a.t - b.t);
+        saveData();
+    } catch { /* optional */ }
 }
 
 function saveData() {
@@ -411,6 +450,7 @@ export function retryAfterSec(text) {
 export const CLASS_LABEL = {
     ok: '성공', quota: '429 할당량 부족', overload: '서버 과부하(5xx)', network: '연결 끊김',
     blocked: '안전 필터 차단', config: '설정 오류', limit: '내 키 한도 초과', empty: '빈 답장', hang: '무한 대기', other: '기타 오류',
+    cut: '답장이 중간에 끊김',
     masked: '중계가 재시도해 늦게 옴',
 };
 
@@ -420,7 +460,7 @@ export const CLASS_LABEL = {
  * An explicit safety block depends on the content far more than on the time, so it counts only a little.
  * My own key's limit is not the server's health: left out, shown separately.
  */
-const FAIL_WEIGHT = { ok: 0, blocked: 0.2, quota: 1, overload: 1, network: 1, hang: 1, empty: 0.7, other: 0.6, config: null, limit: null, masked: 0.3 };
+const FAIL_WEIGHT = { ok: 0, blocked: 0.2, quota: 1, overload: 1, network: 1, hang: 1, cut: 0.7, empty: 0.7, other: 0.6, config: null, limit: null, masked: 0.3 };
 /** A relay error that says every key and region was tried stands for many failed tries, not one. */
 const RELAY_GIVEUP_WEIGHT = 1.5;
 
@@ -630,11 +670,12 @@ export const RATE = {
     noreply: { emoji: '🚫', label: '안 옴', desc: '답장이 안 오거나 끝없이 기다림' },
     broken: { emoji: '💥', label: '캐붕·고장', desc: '답장은 왔는데 망가짐 (캐붕, 깨진 글, 반복, 엉뚱한 말)' },
     dull: { emoji: '😐', label: '노잼', desc: '멀쩡하게 왔는데 재미없음' },
+    soso: { emoji: '🙂', label: '그럭저럭', desc: '무난함. 아주 좋진 않지만 볼만함' },
     good: { emoji: '😊', label: '좋음', desc: '만족' },
 };
-const QUALITY = ['broken', 'dull', 'good'];
+const QUALITY = ['broken', 'dull', 'soso', 'good'];
 // Starting guess before the user has rated anything
-const QUALITY_PRIOR = { broken: 0.12, dull: 0.33, good: 0.55 };
+const QUALITY_PRIOR = { broken: 0.12, dull: 0.26, soso: 0.2, good: 0.42 };
 
 /** Accepts the category id, its Korean label or an old 1-5 number. Exported for testing. */
 export function parseRating(input) {
@@ -644,6 +685,7 @@ export function parseRating(input) {
     if (/^(안옴|무응답|노답|x|1)$/.test(s)) return 'noreply';
     if (/^(캐붕|고장|캐붕고장|캐붕·고장|망가짐|깨짐|2)$/.test(s)) return 'broken';
     if (/^(노잼|별로|재미없음|3)$/.test(s)) return 'dull';
+    if (/^(그럭저럭|쏘쏘|소소|무난|무난함|보통|so-so)$/.test(s)) return 'soso';
     if (/^(좋음|굿|ok|4|5)$/.test(s)) return 'good';
     return null;
 }
@@ -730,7 +772,7 @@ export function serverEvents(d, key, now) {
     const raw = [];
     const failedGens = new Set();
     for (const g of d.gens) {
-        if (g.stopped || g.t > now || !keyMatch(g.key, key)) continue;
+        if (g.stopped || g.ghost || g.t > now || !keyMatch(g.key, key)) continue;
         let cls = outcomeOf(g);
         // 1.5.2: a reply a relay got only after quietly retrying counts as a partial failure
         if (cls === 'ok' && g.masked) cls = 'masked';
@@ -914,7 +956,7 @@ export function outageState(events, now, { recoveryMin = {} } = {}) {
 export function hourlyFailure(events, t, now, halfLifeDays, prior = null, poolEv = null) {
     if (!events.length && !poolEv?.length) {
         // 1.6.0: nothing of its own yet, but similar connections know something
-        if (prior?.n) return { p: prior.p, neff: 0, allW: 0, quota: 0, overload: 0, hang: 0, pooled: true };
+        if (prior?.n) return { p: clamp(prior.p * publicHourFactor(t), 0.01, 0.95), neff: 0, allW: 0, quota: 0, overload: 0, hang: 0, pooled: true };
         return { p: null, neff: 0, allW: 0, quota: 0, overload: 0, hang: 0 };
     }
     let all = 0;
@@ -935,11 +977,12 @@ export function hourlyFailure(events, t, now, halfLifeDays, prior = null, poolEv
         sf += w * e.fail;
         if (e.cls === 'quota') sq += w;
         if (e.cls === 'masked') sq += w * 0.5; // hidden 429s behind a relay
-        if (e.cls === 'overload' || e.cls === 'network') so += w;
+        if (e.cls === 'overload' || e.cls === 'network' || e.cls === 'cut') so += w;
         if (e.cls === 'hang' || e.cls === 'empty' || e.cls === 'noreply') sh += w;
     }
     let k = 2; // prior strength
     let anchor = base;
+    let allPool = 0;
     // 1.6.0: borrow the shape over the day from similar connections (which hours go badly for this model),
     // scaled to this connection's own level: own level, borrowed shape (shrunk toward flat when they know little)
     if (poolEv?.length) {
@@ -950,7 +993,7 @@ export function hourlyFailure(events, t, now, halfLifeDays, prior = null, poolEv
             const wk = w * hourKernel(e.t, t);
             pw += wk; pf += wk * e.fail;
             if (e.cls === 'quota') sq += wk * 0.5;
-            if (e.cls === 'overload' || e.cls === 'network') so += wk * 0.5;
+            if (e.cls === 'overload' || e.cls === 'network' || e.cls === 'cut') so += wk * 0.5;
         }
         if (aw > 0) {
             const pAll = (af + 2 * base) / (aw + 2);
@@ -958,7 +1001,10 @@ export function hourlyFailure(events, t, now, halfLifeDays, prior = null, poolEv
             anchor = clamp(base * clamp(pHour / Math.max(pAll, 0.01), 0.3, 4), 0.01, 0.95);
             k = 2 + Math.min(pw, 10) * 0.2;
         }
+        allPool = aw;
     }
+    // 1.7.0: hardly any records here or nearby: start from when LLM services fail in public incident data
+    if (prior) anchor = clamp(anchor * (1 + (publicHourFactor(t) - 1) * 10 / (10 + allW + allPool)), 0.01, 0.95);
     if (!events.length) return { p: anchor, neff: 0, allW: 0, quota: 0, overload: 0, hang: 0, pooled: true };
     return {
         p: (sf + k * anchor) / (sw + k),
@@ -999,6 +1045,143 @@ export function liveState(events, now, poolEv = null) {
         if (e.fail >= 0.6) poolFails++;
     }
     return { sw, sf, n, recent, lastFail, poolN, poolFails };
+}
+
+// ---------------------------------------------------------------- 1.7.0: predictors that compete
+
+/** Gap since the last try, in minutes: right away, a little later, within the hour, some hours, a new session. */
+const GAP_EDGES = [3, 15, 60, 360];
+const gapBin = (ms) => { const i = GAP_EDGES.findIndex(e => ms / MIN <= e); return i < 0 ? GAP_EDGES.length : i; };
+// Starting guesses: after a failure (chance to fail again), after a success (times the usual level)
+const AFTER_FAIL = [0.7, 0.5, 0.35, 0.25, null];
+const AFTER_OK = [0.5, 0.6, 0.8, 1, 1];
+
+export const BLEND_LABEL = {
+    base: '시간대+최근+장애 종합', hour: '비슷한 시간대', level: '요즘 평균', trend: '방금 흐름', markov: '직전 결과와 기다린 시간',
+};
+const BLEND_START = { base: 0.4, hour: 0.15, level: 0.15, trend: 0.15, markov: 0.15 };
+const BLEND_SHARE = 0.03; // fixed share: how easily another predictor can take over after things change
+const BLEND_STEPS = 150;
+const blendCache = new Map();
+
+/** What each simple predictor says about time `t`, from the events before it. `trans` = counted transitions. */
+function simpleExperts(hist, t, trans) {
+    let lw = 0, lf = 0, rw = 0, rf = 0;
+    for (const e of hist) {
+        const age = t - e.t;
+        const w = decay(age, 4) * (e.bw ?? 1);
+        lw += w; lf += w * e.fail;
+        if (age < 6 * HOUR) { const r = Math.pow(0.5, age / (45 * MIN)); rw += r; rf += r * e.fail; }
+    }
+    const level = (lf + 0.3) / (lw + 2);
+    const last = hist.at(-1);
+    let markov = level;
+    if (last) {
+        const b = gapBin(t - last.t);
+        const failed = last.fail >= 0.6;
+        const start = failed ? Math.max(AFTER_FAIL[b] ?? level, level) : level * AFTER_OK[b];
+        const c = trans[failed ? 1 : 0][b];
+        markov = (c.f + 3 * start) / (c.n + 3);
+    }
+    return { level, trend: (rf + 1.5 * level) / (rw + 1.5), markov };
+}
+
+/**
+ * Mixes several predictors by how well each did on this connection's own past records (all of them, also those
+ * from before this version): every record is predicted from the ones before it, scored, and the weights follow,
+ * with a small share handed around so that a predictor can come back when the server's behaviour changes
+ * (fixed share, Herbster & Warmuth 1998). `markov` learns "failed N minutes ago -> fails again?" (bursty
+ * failures, Gilbert-Elliott). Exported for testing.
+ */
+export function blendState(events, now, halfLifeDays, recoveryMin = {}) {
+    const own = events.filter(e => e.src !== 'ext' && e.t <= now && now - e.t <= 60 * DAY).slice(-400);
+    const n = own.length;
+    let sum = 0;
+    for (const e of own) sum += e.fail * (e.t % 100_003);
+    const id = [n, own[0]?.t, own.at(-1)?.t, sum, halfLifeDays, recoveryMin.quota, recoveryMin.overload].join('|');
+    let st = blendCache.get(id);
+    if (!st) {
+        const names = Object.keys(BLEND_START);
+        const w = { ...BLEND_START };
+        const trans = [0, 1].map(() => AFTER_OK.map(() => ({ n: 0, f: 0 })));
+        const loss = Object.fromEntries([...names, 'mix'].map(k => [k, 0]));
+        let scored = 0;
+        // Hour and weekend of every event once: the replay compares each event with hundreds of others
+        const hrs = own.map(e => hourOf(e.t));
+        const wknd = own.map(e => isWeekend(e.t));
+        const hourAt = (i) => {
+            let all = 0, allW = 0, sf = 0, sw = 0;
+            for (let j = 0; j < i; j++) {
+                const w = decay(own[i].t - own[j].t, halfLifeDays) * (own[j].bw ?? 1);
+                all += w * own[j].fail; allW += w;
+                let dh = Math.abs(hrs[i] - hrs[j]);
+                dh = Math.min(dh, 24 - dh);
+                if (dh > 6) continue; // the kernel is ~0 there
+                const wk = w * Math.exp(-(dh * dh) / 4.5) * (wknd[i] === wknd[j] ? 1 : 0.5);
+                sf += wk * own[j].fail; sw += wk;
+            }
+            return (sf + 2 * (all + 0.3) / (allW + 2)) / (sw + 2);
+        };
+        for (let i = 1; i < n; i++) {
+            const e = own[i];
+            if (i >= n - BLEND_STEPS && i >= 3) {
+                const hist = own.slice(0, i);
+                const x = simpleExperts(hist, e.t, trans);
+                x.hour = hourAt(i);
+                const near = hist.slice(-40); // the last 20 minutes and the current stretch are in here
+                const live = liveState(near, e.t);
+                x.base = (live.sf + 1.5 * x.hour) / (live.sw + 1.5);
+                const out = outageState(near, e.t, { recoveryMin });
+                if (out?.active) x.base = Math.max(x.base, out.pStill * out.failRate + (1 - out.pStill) * x.base);
+                const y = clamp(e.fail, 0, 1);
+                let mix = 0;
+                for (const k of names) mix += w[k] * x[k];
+                loss.mix += (mix - y) ** 2;
+                let tot = 0;
+                for (const k of names) {
+                    const p = clamp(x[k], 0.02, 0.98);
+                    loss[k] += (x[k] - y) ** 2;
+                    w[k] *= Math.pow(p, y) * Math.pow(1 - p, 1 - y);
+                    tot += w[k];
+                }
+                for (const k of names) w[k] = (1 - BLEND_SHARE) * w[k] / tot + BLEND_SHARE * BLEND_START[k];
+                scored++;
+            }
+            const prev = own[i - 1];
+            const c = trans[prev.fail >= 0.6 ? 1 : 0][gapBin(e.t - prev.t)];
+            c.n++; c.f += e.fail;
+        }
+        for (const k of Object.keys(loss)) loss[k] = scored ? loss[k] / scored : null;
+        st = { w, trans, loss, scored };
+        blendCache.set(id, st);
+        if (blendCache.size > 8) blendCache.delete(blendCache.keys().next().value);
+    }
+    // few records: stay with the full prediction (it also knows similar connections)
+    return { ...st, trust: st.scored / (st.scored + 10), now: n ? simpleExperts(own, now, st.trans) : null, last: own.at(-1) || null };
+}
+
+/** "Failed just now: try again at once or wait?" from this connection's own retries. Exported for testing. */
+export function retryAdvice(blend, now) {
+    const last = blend?.last;
+    if (!last || last.fail < 0.6 || now - last.t > HOUR) return null;
+    const c = blend.trans[1];
+    const soon = c[0];
+    const later = { n: c[1].n + c[2].n, f: c[1].f + c[2].f };
+    if (soon.n < 5 || later.n < 5) return null;
+    return { soon: 1 - soon.f / soon.n, later: 1 - later.f / later.n, nSoon: soon.n, nLater: later.n };
+}
+
+/**
+ * Before a connection has records of its own: outages of big LLM services peak on US working days, 8:00-16:00
+ * Pacific time, with fewer at night and on weekends (Chu et al. 2025, observation 8). The paper gives the shape;
+ * the factors are deliberately small. Exported for testing.
+ */
+export function publicHourFactor(t) {
+    const d = new Date(t - 7 * HOUR); // Pacific daylight time, as in the paper
+    const day = d.getUTCDay();
+    if (day === 0 || day === 6) return 0.85;
+    const h = d.getUTCHours();
+    return h >= 8 && h < 16 ? 1.3 : 0.9;
 }
 
 /** Typical minutes from a quota/overload failure until the next success. */
@@ -1101,7 +1284,7 @@ export function autoBrokenTrust(d, now) {
  * the last hour weigh much more (the user just told us). Exported for testing.
  */
 export function qualityAt(events, t, now, halfLifeDays) {
-    const overall = { broken: 0, dull: 0, good: 0 };
+    const overall = Object.fromEntries(QUALITY.map(c => [c, 0]));
     let ow = 0;
     for (const e of events) {
         const w = decay(now - e.t, halfLifeDays) * e.w;
@@ -1112,7 +1295,7 @@ export function qualityAt(events, t, now, halfLifeDays) {
     const base = {};
     for (const c of QUALITY) base[c] = (overall[c] + k0 * QUALITY_PRIOR[c]) / (ow + k0);
 
-    const local = { broken: 0, dull: 0, good: 0 };
+    const local = Object.fromEntries(QUALITY.map(c => [c, 0]));
     let lw = 0;
     const atNow = Math.abs(t - now) < MIN;
     for (const e of events) {
@@ -1129,7 +1312,7 @@ export function qualityAt(events, t, now, halfLifeDays) {
 
 /** 1-5 score: chance a reply arrives, times how good replies tend to be, minus slowness. */
 export function scoreFrom(pReply, dist, latRatio) {
-    const q = dist ? dist.good + 0.45 * dist.dull : 0.8;
+    const q = dist ? dist.good + 0.75 * dist.soso + 0.45 * dist.dull : 0.8;
     let sc = 1 + 4 * pReply * q;
     if (latRatio) sc -= 0.6 * clamp(Math.log2(latRatio), 0, 2);
     return clamp(sc, 1, 5);
@@ -1156,7 +1339,7 @@ export function labelWhy(pReply, quality, lat) {
     if (d && quality.rated && d.broken >= 0.3) parts.push('캐붕이 잦아요');
     else if (d && quality.rated && d.dull >= 0.45) parts.push('노잼이 잦아요');
     if (lat?.ratio >= 2) parts.push('느려요');
-    if (!parts.length && pReply >= 0.85 && d && d.good >= 0.5) parts.push('잘 오고 질도 괜찮아요');
+    if (!parts.length && pReply >= 0.85 && d && d.good + d.soso >= 0.6) parts.push('잘 오고 질도 괜찮아요');
     return parts.join(' · ');
 }
 
@@ -1165,6 +1348,7 @@ export function qualityMood(dist, rated) {
     if (!dist) return null;
     if (dist.broken >= 0.3) return { key: 'broken', ...RATE.broken };
     if (dist.dull >= 0.45) return { key: 'dull', ...RATE.dull };
+    if (rated && dist.soso >= 0.4 && dist.soso > dist.good) return { key: 'soso', ...RATE.soso };
     if (rated && dist.good >= 0.5) return { key: 'good', ...RATE.good };
     return null;
 }
@@ -1245,11 +1429,19 @@ export function predict(d, settings, key, now) {
     if (outage?.active && pFail != null) {
         pFail = Math.max(pFail, outage.pStill * outage.failRate + (1 - outage.pStill) * pFail);
     }
+    // 1.7.0: let the predictors that were right on this connection's own records speak louder
+    const blend = settings.blend !== false && pFail != null ? blendState(ev, now, hl, recoveryMin) : null;
+    if (blend?.scored) {
+        const x = { ...blend.now, hour: hour.p ?? pFail, base: pFail };
+        let mix = 0;
+        for (const k of Object.keys(blend.w)) mix += blend.w[k] * x[k];
+        pFail = blend.trust * mix + (1 - blend.trust) * pFail;
+    }
     // Google announced an incident for this product/region
     const incident = incidentFor(d, key, now);
     if (incident) pFail = 1 - (1 - (pFail ?? 0.15)) * (1 - incident.weight);
     // My own key's limit (not the server): the latest result of this connection, nothing went through since
-    const lastOwn = d.gens.filter(g => keyMatch(g.key, key) && !g.stopped && g.t <= now).at(-1);
+    const lastOwn = d.gens.filter(g => keyMatch(g.key, key) && !g.stopped && !g.ghost && g.t <= now).at(-1);
     const limit = lastOwn && outcomeOf(lastOwn) === 'limit' && now - lastOwn.t < 24 * HOUR ? lastOwn : null;
     // 1.6.0: first token much slower than usual = requests are queueing at the server, which tends to come
     // before 429/5xx (time to first token = queue wait + prefill). Raise the odds of no reply a little.
@@ -1292,10 +1484,16 @@ export function predict(d, settings, key, now) {
         const autoQ = qev.filter(e => e.src === 'auto').length;
         const poolQ = qev.filter(e => e.src === 'pool').length;
         const from = [ownQ ? `이 연결 평가 ${ownQ}개` : '', poolQ ? `비슷한 연결 평가 ${poolQ}개(비슷한 만큼만)` : '', autoQ ? `자동 감지 ${autoQ}건` : ''].filter(Boolean).join(' · ');
-        reasons.push(`답장 질 예상: 좋음 ${pct(q.good)} · 노잼 ${pct(q.dull)} · 캐붕 ${pct(q.broken)}${from ? ` (${from})` : ''}${!pooled && anyKeyRatings && settings.perConnection ? ' (이 연결 평가가 적어 전체 평가 참고)' : ''}`);
+        reasons.push(`답장 질 예상: 좋음 ${pct(q.good)} · 그럭저럭 ${pct(q.soso)} · 노잼 ${pct(q.dull)} · 캐붕 ${pct(q.broken)}${from ? ` (${from})` : ''}${!pooled && anyKeyRatings && settings.perConnection ? ' (이 연결 평가가 적어 전체 평가 참고)' : ''}`);
     } else {
         reasons.push('답장 질은 아직 평가가 없어 기본값으로 계산 중이에요');
     }
+    if (blend?.scored >= 15) {
+        const top = Object.entries(blend.w).sort((a, b) => b[1] - a[1])[0];
+        if (top[0] !== 'base' && top[1] >= 0.35) reasons.push(`이 연결은 지난 ${blend.scored}번 기록에서 "${BLEND_LABEL[top[0]]}" 방식이 가장 잘 맞아서 더 크게 반영했어요`);
+    }
+    const retry = retryAdvice(blend, now);
+    if (retry) reasons.push(`실패한 뒤 3분 안에 다시 보내면 ${pct(retry.soon)}, 3분~1시간 기다리면 ${pct(retry.later)} 확률로 답장이 왔어요 (내 기록 ${retry.nSoon + retry.nLater}번)`);
     const lastAuto = qev.filter(e => e.src === 'auto' && now - e.t < HOUR).at(-1);
     if (lastAuto) reasons.push(`${Math.round((now - lastAuto.t) / MIN)}분 전 답장이 망가져 보였어요 (${lastAuto.why})`);
 
@@ -1346,6 +1544,11 @@ export function predict(d, settings, key, now) {
         const q = qualityAt(qev, t, now, hl);
         const known = h.p != null && (h.neff >= 0.3 || (poolEv?.length > 0 && (h.allW || 0) + (prior?.n || 0) > 0));
         let hp = h.p;
+        // 1.7.0: if the hour of day did not help here so far, lean on the recent average instead of the hour
+        if (known && blend?.scored) {
+            const flat = blend.trust * (blend.w.level + blend.w.trend + blend.w.markov);
+            hp = (1 - flat) * hp + flat * blend.now.level;
+        }
         // An ongoing outage or incident fades out along its recovery curve over the next hours
         if (known && outage?.active) {
             const still = outage.stillAt(t);
@@ -1364,7 +1567,7 @@ export function predict(d, settings, key, now) {
     }
 
     return {
-        score, pReply, pRaw, range, cal, prior, slowWarn, pGood, quality, mood: qualityMood(quality.dist, quality.rated),
+        score, pReply, pRaw, range, cal, prior, blend, retry, slowWarn, pGood, quality, mood: qualityMood(quality.dist, quality.rated),
         label: labelFor(score), labelWhy: labelWhy(pReply, quality, lat), confidence, reasons, forecast, recovery, lat,
         outage: outage?.active ? outage : null, ext, incident, limit, pFailCalm, relay: relayInfo,
         events: ev.length, qualityEvents: qev.length,
@@ -1380,7 +1583,7 @@ function onGenStarted(type, _params, dryRun) {
     if (dryRun || SKIP_TYPES.has(type) || !getSettings().enabled) return;
     // A previous generation that never reported its end gets closed here
     if (pending) finalize();
-    pending = { t: Date.now(), t0: performance.now(), key: connKey(), type, ttft: null, got: false, empty: false, text: '', mesDate: null, error: false, errText: '', apiError: false, stopped: false, stoppedAt: null };
+    pending = { t: Date.now(), t0: performance.now(), sent: !CAN_SEE_SEND, lastTok: null, key: connKey(), type, ttft: null, got: false, empty: false, text: '', mesDate: null, error: false, errText: '', apiError: false, stopped: false, stoppedAt: null };
     // 1.6.0: what we predicted right before sending (uncorrected), to check later how right it was
     // (computed right after, so sending is not held up; only records from before this generation count)
     const p = pending;
@@ -1392,8 +1595,24 @@ function onGenStarted(type, _params, dryRun) {
     }, 0);
 }
 
+/** Old SillyTavern versions without this event: treat every generation as sent, as before. */
+const CAN_SEE_SEND = !!globalThis.SillyTavern?.getContext?.()?.event_types?.GENERATE_AFTER_DATA;
+
+/**
+ * 1.7.0: the prompt is ready and goes out now. Before this, slash commands and set-up problems can end a
+ * "generation" that never reached the server, and other extensions may spend many seconds preparing the prompt:
+ * so the clock starts here, and what never got here is not recorded.
+ */
+function onPromptReady(_data, dryRun) {
+    if (dryRun || !pending || pending.sent) return;
+    pending.sent = true;
+    pending.t0 = performance.now();
+}
+
 function onToken() {
-    if (pending && pending.ttft == null) pending.ttft = performance.now() - pending.t0;
+    if (!pending) return;
+    pending.lastTok = performance.now();
+    if (pending.ttft == null) pending.ttft = pending.lastTok - pending.t0;
 }
 
 function onMessageReceived(id) {
@@ -1402,7 +1621,11 @@ function onMessageReceived(id) {
     const text = String(msg?.mes ?? '');
     pending.got = true;
     pending.text = text;
-    pending.empty = !text.trim();
+    // SillyTavern shows "..." until the first letters arrive: a message that still says so is no reply
+    pending.empty = !text.trim() || text.trim() === '...';
+    // The stream broke off (SillyTavern only logs this, no error message): stopped, but neither finished nor by the user
+    const sp = SillyTavern.getContext().streamingProcessor;
+    pending.broke = !!(sp && sp.messageId === id && sp.isStopped && !sp.isFinished);
     // send_date identifies this reply (and this swipe) later, when the user rates the message
     pending.mesDate = msg?.send_date ?? null;
 }
@@ -1424,17 +1647,45 @@ function onGenEnded() {
 /**
  * Decides what happened to a generation. Exported for testing.
  * A stop pressed after waiting a long time with nothing arriving is an endless wait (the server never answered);
- * a stop after text started coming, or a quick stop, says nothing about the server.
+ * a quick stop, or a stop while text was still coming, says nothing about the server.
+ * 1.7.0: text that came and then stood still for that long before the stop = the connection died halfway
+ * (SillyTavern keeps waiting then); nothing at all without an error = lost connection.
  */
 export function outcomeFor(p, hangMs) {
     if (p.stopped) {
         const waited = (p.stoppedAt ?? p.end) - p.t0;
         const nothing = p.ttft == null && !(p.got && !p.empty);
-        return nothing && waited >= hangMs ? 'hang' : 'stopped';
+        if (nothing) return waited >= hangMs ? 'hang' : 'stopped';
+        const still = p.lastTok != null ? (p.stoppedAt ?? p.end) - p.lastTok : 0;
+        return still >= hangMs ? 'cut' : 'stopped';
     }
     if (p.error) return p.apiError ? classifyError(p.errText) : 'config';
-    if (!p.got || p.empty) return 'empty';
+    if (p.broke) return p.empty ? 'network' : 'cut';
+    if (!p.got) return p.ttft == null ? 'network' : 'cut';
+    if (p.empty) return 'empty';
     return 'ok';
+}
+
+/**
+ * 1.7.0: how long is "endless" for this connection: the setting, or twice its usual wait if that is longer
+ * (thinking models can take a minute before the first letter). Exported for testing.
+ */
+export function hangLimitMs(gens, key, hangSeconds) {
+    const own = gens.filter(g => keyMatch(g.key, key) && g.ok && !g.stopped).slice(-30);
+    const usual = own.length >= 5 ? median(own.map(g => g.ttft ?? g.ms)) : null;
+    return Math.max((hangSeconds || 20) * 1000, usual ? Math.min(2 * usual, 5 * MIN) : 0);
+}
+
+/** The page is closed or reloaded while waiting: people do that when a reply hangs, and the record was lost. */
+function onPageHide() {
+    const p = pending;
+    if (!p || !p.sent || p.got || p.error) return;
+    const now = performance.now();
+    const cls = outcomeFor({ ...p, stopped: true, stoppedAt: now }, hangLimitMs(data.gens, p.key, getSettings().hangSeconds));
+    if (cls === 'stopped') return;
+    try {
+        localStorage.setItem(LOST_KEY, JSON.stringify({ t: p.t, key: p.key, type: p.type, ok: false, cls, stopped: false, ms: Math.round(now - p.t0), ttft: p.ttft != null ? Math.round(p.ttft) : null, pred: p.pred }));
+    } catch { /* storage full or blocked */ }
 }
 
 function finalize() {
@@ -1442,9 +1693,11 @@ function finalize() {
     const p = pending;
     if (!p) return;
     pending = null;
+    // Never sent (a slash command, a set-up problem): says nothing about the server
+    if (!p.sent && !p.error && !p.got) return;
     const s = getSettings();
     p.end = performance.now();
-    const outcome = outcomeFor(p, (s.hangSeconds || 20) * 1000);
+    const outcome = outcomeFor(p, hangLimitMs(data.gens, p.key, s.hangSeconds));
     const stopped = outcome === 'stopped';
     const cls = stopped ? 'ok' : outcome;
     const rec = {
@@ -2025,7 +2278,7 @@ let ratingToast = null;
 
 /** The latest real generation of this connection that the rating will be about. */
 function lastGenFor(key) {
-    return data.gens.filter(g => g.key === key && !g.stopped).at(-1);
+    return data.gens.filter(g => g.key === key && !g.stopped && !g.ghost).at(-1);
 }
 
 /**
@@ -2065,7 +2318,7 @@ function showRatingPrompt() {
     saveData();
     const html = `<div class="sp-prompt">방금 답장 어땠어요? <small>(${esc(prettyKey(connKey()))})</small>
         <div class="sp-rates">${rateButtonsHtml()}</div>
-        <div class="sp-legend">안 옴 = 안 오거나 끝없이 기다림 · 캐붕·고장 = 왔는데 망가짐 · 노잼 = 멀쩡한데 재미없음</div>
+        <div class="sp-legend">안 옴 = 안 오거나 끝없이 기다림 · 캐붕·고장 = 왔는데 망가짐 · 노잼 = 멀쩡한데 재미없음 · 그럭저럭 = 무난하게 볼만함</div>
         <button class="sp-skip menu_button">건너뛰기</button></div>`;
     ratingToast = toastr.info(html, 'Server Pulse', {
         escapeHtml: false, timeOut: 90_000, extendedTimeOut: 30_000, tapToDismiss: false, closeButton: true,
@@ -2106,7 +2359,7 @@ function maybePrompt() {
 
 // ---------------------------------------------------------------- per-message rating button
 
-const MES_RATE = ['broken', 'dull', 'good']; // on a message the reply arrived, so "no reply" is not offered here
+const MES_RATE = QUALITY; // on a message the reply arrived, so "no reply" is not offered here
 
 function mesButtonHtml() {
     return '<div title="이 답장 평가 (Server Pulse)" class="mes_button sp_mes_rate fa-solid fa-heart-pulse" data-i18n="[title]Rate this reply"></div>';
@@ -2209,7 +2462,7 @@ function refreshBadge() {
 
 function statsTable(now) {
     const byKey = new Map();
-    for (const g of data.gens.filter(x => now - x.t <= DAY && !x.stopped)) {
+    for (const g of data.gens.filter(x => now - x.t <= DAY && !x.stopped && !x.ghost)) {
         if (!byKey.has(g.key)) byKey.set(g.key, []);
         byKey.get(g.key).push(g);
     }
@@ -2220,7 +2473,7 @@ function statsTable(now) {
         const counted = gs.filter(g => FAIL_WEIGHT[outcomeOf(g)] != null);
         const rate = counted.length ? Math.round((1 - counted.reduce((x, g) => x + FAIL_WEIGHT[outcomeOf(g)], 0) / counted.length) * 100) : '-';
         const ttft = median(ok.map(g => g.ttft));
-        return `<tr><td>${esc(prettyKey(k))}</td><td>${gs.length}</td><td>${rate}%</td><td>${c('quota')}</td><td>${c('overload') + c('network')}</td><td>${c('empty') + c('hang')}</td><td>${ttft != null ? fmtMs(ttft) : fmtMs(median(ok.map(g => g.ms)))}</td></tr>`;
+        return `<tr><td>${esc(prettyKey(k))}</td><td>${gs.length}</td><td>${rate}%</td><td>${c('quota')}</td><td>${c('overload') + c('network') + c('cut')}</td><td>${c('empty') + c('hang')}</td><td>${ttft != null ? fmtMs(ttft) : fmtMs(median(ok.map(g => g.ms)))}</td></tr>`;
     }).join('');
     return `<table class="sp-table"><tr><th>연결</th><th>생성</th><th>답장 옴</th><th>429</th><th>5xx·끊김</th><th>빈 답장·대기</th><th>첫 글자</th></tr>${rows}</table>
         <p class="sp-muted">빈 답장과 무한 대기(오래 기다리다 멈춤)도 "답장 안 옴"으로 쳐요. 안전 필터 차단은 조금만 반영해요.</p>`;
@@ -2229,20 +2482,20 @@ function statsTable(now) {
 function qualityTable(now) {
     const byKey = new Map();
     for (const r of data.ratings.filter(x => now - x.t <= 14 * DAY)) {
-        if (!byKey.has(r.key)) byKey.set(r.key, { noreply: 0, broken: 0, dull: 0, good: 0 });
+        if (!byKey.has(r.key)) byKey.set(r.key, { noreply: 0, broken: 0, dull: 0, soso: 0, good: 0 });
         byKey.get(r.key)[r.cat] = (byKey.get(r.key)[r.cat] || 0) + 1;
     }
     if (!byKey.size) return '<p class="sp-muted">아직 평가가 없어요. 답장이 온 뒤 가끔 물어볼게요. 위 버튼으로 바로 남겨도 돼요.</p>';
     const rows = [...byKey].map(([k, c]) => {
-        const total = c.broken + c.dull + c.good;
+        const total = c.broken + c.dull + c.soso + c.good;
         const bar = total ? `<div class="sp-qbar">${QUALITY.map(q => `<span class="sp-q-${q}" style="flex:${c[q]}" title="${RATE[q].label} ${c[q]}"></span>`).join('')}</div>` : '';
-        return `<tr><td>${esc(prettyKey(k))}${bar}</td><td>${c.noreply}</td><td>${c.broken}</td><td>${c.dull}</td><td>${c.good}</td></tr>`;
+        return `<tr><td>${esc(prettyKey(k))}${bar}</td><td>${c.noreply}</td><td>${c.broken}</td><td>${c.dull}</td><td>${c.soso}</td><td>${c.good}</td></tr>`;
     }).join('');
-    return `<table class="sp-table"><tr><th>연결 (14일)</th><th>🚫 안 옴</th><th>💥 캐붕</th><th>😐 노잼</th><th>😊 좋음</th></tr>${rows}</table>`;
+    return `<table class="sp-table"><tr><th>연결 (14일)</th><th>🚫 안 옴</th><th>💥 캐붕</th><th>😐 노잼</th><th>🙂 그럭저럭</th><th>😊 좋음</th></tr>${rows}</table>`;
 }
 
 function recentFailures(now) {
-    const fails = data.gens.filter(g => now - g.t <= DAY && !g.stopped && (outcomeOf(g) !== 'ok' || g.sus || g.masked)).slice(-6).reverse();
+    const fails = data.gens.filter(g => now - g.t <= DAY && !g.stopped && !g.ghost && (outcomeOf(g) !== 'ok' || g.sus || g.masked)).slice(-6).reverse();
     if (!fails.length) return '';
     return `<ul class="sp-fails">${fails.map(g => {
         const c = outcomeOf(g);
@@ -2292,10 +2545,10 @@ function forecastHtml(p) {
         const lab = labelFor(f.score);
         const height = f.reply == null ? 6 : Math.max(4, Math.round(f.reply * 100));
         const why = f.quota >= 0.15 ? ' · 429 잦음' : f.overload >= 0.15 ? ' · 과부하 잦음' : f.hang >= 0.15 ? ' · 빈 답장·대기 잦음' : '';
-        const q = ` · 좋음 ${pct(f.dist.good)} / 노잼 ${pct(f.dist.dull)} / 캐붕 ${pct(f.dist.broken)}`;
+        const q = ` · 좋음 ${pct(f.dist.good)} / 그럭저럭 ${pct(f.dist.soso)} / 노잼 ${pct(f.dist.dull)} / 캐붕 ${pct(f.dist.broken)}`;
         const mood = f.qneff >= 2 ? qualityMood(f.dist, true) : null;
         return `<div class="sp-bar-col" title="${h}시: ${f.reply == null ? '기록 없음' : `답장 올 확률 ${pct(f.reply)}${why}${f.qneff >= 2 ? q : ''}`}">
-            ${mood && mood.key !== 'good' ? `<div class="sp-bar-mood">${mood.emoji}</div>` : ''}
+            ${mood && mood.key !== 'good' && mood.key !== 'soso' ? `<div class="sp-bar-mood">${mood.emoji}</div>` : ''}
             <div class="sp-bar ${lab.cls}" style="height:${height}%"></div><div class="sp-bar-h">${h % 3 === 0 ? h : ''}</div></div>`;
     }).join('');
     const known = p.forecast.filter(f => f.reply != null);
@@ -2310,6 +2563,16 @@ function forecastHtml(p) {
         tip = `잘 될 것 같은 시간: <b>${best.join(', ')}</b>${worstWhy ? ` · 피하면 좋은 시간: <b>${new Date(worst.t).getHours()}시</b> (${worstWhy})` : ''}`;
     }
     return `<div class="sp-forecast">${bars}</div><div class="sp-tip">${tip}</div>`;
+}
+
+/** 1.7.0: which predictor did best on this connection's own records. Shown from 15 records. */
+function blendHtml(p) {
+    const b = p.blend;
+    if (!b || b.scored < 15) return '';
+    const rows = Object.entries(b.w).sort((x, y) => y[1] - x[1])
+        .map(([k, w]) => `<tr><td>${esc(BLEND_LABEL[k])}</td><td>${pct(w)}</td><td>${b.loss[k].toFixed(3)}</td></tr>`).join('');
+    return `<table class="sp-table"><tr><th>예측 방식</th><th>지금 비중</th><th>틀린 정도</th></tr>${rows}</table>
+        <p class="sp-muted">이 연결의 지난 기록 ${b.scored}번을 하나씩 다시 맞혀 보고, 잘 맞힌 방식을 더 믿어요. 섞은 예측의 틀린 정도는 ${b.loss.mix.toFixed(3)}이에요 (0이 완벽).</p>`;
 }
 
 /** 1.6.0: past predictions next to what happened (all connections, 30 days). */
@@ -2464,6 +2727,7 @@ async function renderDashboard() {
         <h4>앞으로 24시간</h4>
         ${forecastHtml(p)}
         <h4>예측이 얼마나 맞았나</h4>
+        ${blendHtml(p)}
         ${calibrationHtml(p, now)}
         <h4>요일·시간별 답장 올 확률</h4>
         ${heatmapHtml(now, s, key)}
@@ -2510,10 +2774,12 @@ function createSettingsUI() {
                 <small>새 모델·새 중계처럼 기록이 거의 없을 때, 같은 모델의 다른 지역·같은 중계의 다른 모델·같은 계열 모델 기록을 비슷한 만큼만 빌려 와요. 이 연결 기록이 쌓일수록 빌려 오는 비중은 줄어요.</small>
                 <label class="checkbox_label"><input id="sp_calibrate" type="checkbox" /><span>지난 예측으로 스스로 보정</span></label>
                 <small>보내기 직전의 예측과 실제 결과를 같이 기록해 두고, 20번 넘게 쌓이면 늘 낙관적이거나 비관적이었던 만큼 확률을 바로잡아요. 바로잡아서 더 정확해질 때만 써요.</small>
+                <label class="checkbox_label"><input id="sp_blend" type="checkbox" /><span>잘 맞는 예측 방식을 골라 섞기</span></label>
+                <small>시간대, 요즘 평균, 방금 흐름, 직전 결과 등 여러 방식으로 지난 기록을 다시 맞혀 보고, 이 연결에서 잘 맞은 방식을 더 크게 반영해요.</small>
                 <label class="checkbox_label"><input id="sp_ttft_warn" type="checkbox" /><span>첫 글자가 평소보다 2배 넘게 느리면 미리 경고</span></label>
                 <small>서버에 요청이 밀리면 429·과부하가 나기 전에 첫 글자부터 느려지는 경우가 많아요. 이때 실패 가능성을 조금 올려 보여 줘요.</small>
                 <label class="checkbox_label"><input id="sp_mes_btn" type="checkbox" /><span>메시지마다 평가 단추(<i class="fa-solid fa-heart-pulse"></i>) 표시</span></label>
-                <small>AI 메시지의 연필 옆 단추를 누르면 그 답장을 💥 캐붕·고장 / 😐 노잼 / 😊 좋음 으로 평가해요. 같은 답장을 다시 누르면 평가가 바뀌어요. "안 옴"은 배지를 눌러 대시보드에서 남겨요.</small>
+                <small>AI 메시지의 연필 옆 단추를 누르면 그 답장을 💥 캐붕·고장 / 😐 노잼 / 🙂 그럭저럭 / 😊 좋음 으로 평가해요. 같은 답장을 다시 누르면 평가가 바뀌어요. "안 옴"은 배지를 눌러 대시보드에서 남겨요.</small>
                 <label class="checkbox_label"><input id="sp_auto_ask" type="checkbox" /><span>답장이 오면 평가 창 자동으로 띄우기</span></label>
                 <div id="sp_auto_ask_opts">
                     <label for="sp_rate_int">자동 평가 창 간격(분)</label>
@@ -2523,7 +2789,7 @@ function createSettingsUI() {
                 </div>
                 <label for="sp_hang">무한 대기로 칠 시간(초)</label>
                 <input id="sp_hang" class="text_pole" type="number" min="5" max="600" step="5" />
-                <small>아무 글자도 안 온 채로 이만큼 기다리다 멈추면 "답장 안 옴"으로 기록해요.</small>
+                <small>아무 글자도 안 온 채로 이만큼 기다리다 멈추면 "답장 안 옴"으로, 글자가 오다가 이만큼 멈춰 있어서 멈추면 "중간에 끊김"으로 기록해요. 평소에 더 오래 걸리는 모델은 평소의 2배까지 기다려 줘요.</small>
                 <label class="checkbox_label"><input id="sp_auto_broken" type="checkbox" /><span>망가진 답장 자동 감지 (반복, 깨진 글자, 다른 언어 섞임, 너무 짧게 끊김)</span></label>
                 <small>약한 단서로만 써요. 직접 평가가 있으면 평가가 우선이에요. 자동 감지된 답장에 직접 평가를 남기면, 자주 틀리는 감지 종류는 점점 덜 반영해요.</small>
                 <label for="sp_probe_int">API 직접 측정 간격(분, 0 = 끔)</label>
@@ -2569,7 +2835,7 @@ function createSettingsUI() {
                     <div id="sp_reset" class="menu_button menu_button_icon redWarningBG"><i class="fa-solid fa-trash"></i><span>기록 초기화</span></div>
                 </div>
                 <input id="sp_import_file" type="file" accept=".json,application/json" hidden />
-                <small>슬래시 명령: <code>/pulse</code> (대시보드), <code>/pulse-rate 노잼</code> (안옴 · 캐붕 · 노잼 · 좋음), <code>/pulse-probe</code> (지금 측정)</small>
+                <small>슬래시 명령: <code>/pulse</code> (대시보드), <code>/pulse-rate 노잼</code> (안옴 · 캐붕 · 노잼 · 그럭저럭 · 좋음), <code>/pulse-probe</code> (지금 측정)</small>
             </div>
         </div>
     </div>`;
@@ -2596,6 +2862,7 @@ function createSettingsUI() {
     bindCheck('sp_pooling', 'pooling', refreshBadge);
     bindCheck('sp_calibrate', 'calibrate', refreshBadge);
     bindCheck('sp_ttft_warn', 'ttftWarn', refreshBadge);
+    bindCheck('sp_blend', 'blend', refreshBadge);
     $('sp_badge_pos').value = s.badgePos || 'top-right';
     $('sp_badge_pos').addEventListener('change', () => { s.badgePos = $('sp_badge_pos').value; saveSettingsDebounced(); refreshBadge(); });
     bindCheck('sp_ping_st', 'pingSillyTavern');
@@ -2649,6 +2916,7 @@ function createSettingsUI() {
         try {
             const incoming = JSON.parse(await file.text());
             migrateRatings(incoming.ratings);
+            if (Array.isArray(incoming.gens)) repairGens({ gens: incoming.gens, ratings: incoming.ratings || [], repaired170: incoming.repaired170 });
             for (const k of ['gens', 'pings', 'ratings', 'probes']) {
                 if (!Array.isArray(incoming[k])) continue;
                 const seen = new Set(data[k].map(x => `${x.t}|${x.key ?? x.target}`));
@@ -2713,18 +2981,18 @@ function registerCommands() {
         callback: (_named, unnamed) => {
             const cat = addRating(String(unnamed ?? '').trim());
             if (cat) toastr.success(`${RATE[cat].emoji} ${RATE[cat].label}(으)로 기록했어요.`);
-            else toastr.warning('안옴 · 캐붕 · 노잼 · 좋음 중 하나를 넣어 주세요.');
+            else toastr.warning('안옴 · 캐붕 · 노잼 · 그럭저럭 · 좋음 중 하나를 넣어 주세요.');
             return cat || '';
         },
         unnamedArgumentList: [
             SlashCommandArgument.fromProps({
-                description: 'how the last reply was: 안옴 (no reply), 캐붕 (broken), 노잼 (dull), 좋음 (good)',
+                description: 'how the last reply was: 안옴 (no reply), 캐붕 (broken), 노잼 (dull), 그럭저럭 (so-so), 좋음 (good)',
                 typeList: [ARGUMENT_TYPE.STRING],
                 isRequired: true,
-                enumList: ['안옴', '캐붕', '노잼', '좋음'],
+                enumList: ['안옴', '캐붕', '노잼', '그럭저럭', '좋음'],
             }),
         ],
-        helpString: '<div>방금 답장을 평가합니다. <code>안옴</code> · <code>캐붕</code> · <code>노잼</code> · <code>좋음</code>. 예: <code>/pulse-rate 노잼</code></div>',
+        helpString: '<div>방금 답장을 평가합니다. <code>안옴</code> · <code>캐붕</code> · <code>노잼</code> · <code>그럭저럭</code> · <code>좋음</code>. 예: <code>/pulse-rate 노잼</code></div>',
     }));
 }
 
@@ -2768,6 +3036,8 @@ if (globalThis.SillyTavern?.getContext) {
             installMesButtons();
 
             eventSource.on(event_types.GENERATION_STARTED, onGenStarted);
+            if (event_types.GENERATE_AFTER_DATA) eventSource.on(event_types.GENERATE_AFTER_DATA, onPromptReady);
+            window.addEventListener('pagehide', onPageHide);
             eventSource.on(event_types.STREAM_TOKEN_RECEIVED, onToken);
             eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
             eventSource.on(event_types.GENERATION_STOPPED, onStopped);
