@@ -126,6 +126,7 @@ async function loadData() {
         const stored = await SillyTavern.libs.localforage.getItem(STORE_KEY);
         if (stored && typeof stored === 'object') data = { ...data, ...stored };
         migrateData(data);
+        await rekeyProbes(data);
     } catch (err) {
         console.warn(LOG, 'load failed', err);
     }
@@ -232,6 +233,62 @@ function connKey() {
         console.debug(LOG, 'connKey', err);
     }
     return String(c.mainApi || 'unknown');
+}
+
+/**
+ * 1.8.1: the connection a profile really sends to, as a key like connKey()'s. Reads the same profile fields
+ * SillyTavern 1.19.1 uses for the request (ConnectionManagerRequestService.sendRequest) plus profileOverrides().
+ * null = unknown API. Exported for testing.
+ */
+export function profileKey(profile, api, cc = {}, proxies = []) {
+    if (!profile || !api) return null;
+    const url = profile['api-url'] || '';
+    const model = profile.model || '';
+    if (api.selected === 'openai' && api.source) {
+        return makeConnKey({
+            mainApi: 'openai', model,
+            cc: {
+                chat_completion_source: api.source,
+                custom_url: url,
+                vertexai_region: url || cc.vertexai_region,
+                nanogpt_provider: !model || model === cc.nanogpt_model ? cc.nanogpt_provider : '',
+                reverse_proxy: proxies.find(p => p.name === profile.proxy)?.url,
+            },
+        });
+    }
+    if (api.selected === 'textgenerationwebui') {
+        let tcHost = '';
+        try { tcHost = new URL(url).host; } catch { /* no server url */ }
+        return makeConnKey({ mainApi: api.selected, tcType: api.type, tcHost });
+    }
+    return null;
+}
+
+/** profileKey() for saved profiles that pass `test`; null unless exactly one does. */
+async function savedProfileKey(test) {
+    const ctx = SillyTavern.getContext();
+    const found = (ctx.extensionSettings.connectionManager?.profiles || []).filter(test);
+    if (found.length !== 1) return null;
+    let proxies = [];
+    if (found[0].proxy) {
+        try { ({ proxies } = await import('../../../openai.js')); } catch { /* proxy list not readable: no relay tag */ }
+    }
+    return profileKey(found[0], ctx.CONNECT_API_MAP?.[found[0].api], ctx.chatCompletionSettings, proxies);
+}
+
+/**
+ * 1.8.1: older versions stored a probe made through a profile under the connection in use at that moment.
+ * Moves those to the profile's own connection, once. Records whose profile is gone stay as they are.
+ */
+async function rekeyProbes(d) {
+    if (d.rekeyed181) return;
+    const keys = new Map();
+    for (const p of d.probes || []) {
+        if (!p?.via) continue;
+        if (!keys.has(p.via)) keys.set(p.via, await savedProfileKey(x => x.name === p.via));
+        p.key = keys.get(p.via) || p.key;
+    }
+    d.rekeyed181 = true;
 }
 
 /** The current connection's relay, if it goes through one (custom address, or another source's reverse proxy). */
@@ -2227,8 +2284,8 @@ export function probeClass(errMsg) {
 
 /**
  * Sends a tiny real request to the API and records success and latency.
- * Results are stored under the current main connection, so the prediction for it improves
- * even when the probe goes through a cheaper profile on the same server.
+ * Results are stored under the connection that was really measured (1.8.1). When that is not the one in use,
+ * the prediction borrows them only as far as the two are alike (similarEvents).
  */
 async function runProbe({ manual = false } = {}) {
     const s = getSettings();
@@ -2236,16 +2293,19 @@ async function runProbe({ manual = false } = {}) {
         if (manual) toastr.info('생성 중이라 나중에 측정할게요.');
         return null;
     }
-    const key = connKey();
+    probeRunning = true;
     const now = Date.now();
     data.lastProbeAt = now;
+    const via = profileName(s.probeProfileId);
+    const key = (via && await savedProfileKey(x => x.id === s.probeProfileId)) || connKey();
     if (!manual) {
         // A real generation recently? That already tells us how the server is doing: save the request
         const recent = data.gens.some(g => g.key === key && !g.stopped && now - g.t < s.probeIntervalMin * MIN);
-        if (recent) return null;
+        if (recent) {
+            probeRunning = false;
+            return null;
+        }
     }
-    probeRunning = true;
-    const via = profileName(s.probeProfileId);
     const t0 = performance.now();
     let empty = false;
     let error = '';
@@ -2923,7 +2983,7 @@ function createSettingsUI() {
                     ${num('sp_probe_int', '측정 간격(분, 0 = 끔)', 0, 1440, 5, '진짜 요청을 보내서 재요. 유료 API면 요금이 나가요. 그 사이 답장을 받았으면 건너뛰어요.')}
                     <label class="sp-field" for="sp_probe_profile">측정에 쓸 연결
                         <select id="sp_probe_profile" class="text_pole"></select>
-                        <small>프로필의 API·모델·키로 아래 문장만 보내요. 프리셋, 캐릭터, 채팅은 안 들어가요. 결과는 지금 쓰는 연결의 기록으로 남으니 같은 서버의 프로필을 고르세요.</small></label>
+                        <small>프로필의 API·모델·키로 아래 문장만 보내요. 프리셋, 캐릭터, 채팅은 안 들어가요. 결과는 측정한 프로필의 연결로 기록돼요. 지금 쓰는 연결과 다르면 비슷한 만큼만 예측에 반영해요.</small></label>
                     ${tog('sp_probe_preset', '프로필에 묶인 프리셋 설정(온도 등)도 적용')}
                     <label class="sp-field" for="sp_probe_sys">시스템 프롬프트 (비우면 기본값)
                         <textarea id="sp_probe_sys" class="text_pole" rows="2"></textarea></label>
@@ -3035,6 +3095,7 @@ function createSettingsUI() {
             if (!incoming || !['gens', 'ratings', 'probes', 'pings'].some(k => Array.isArray(incoming[k]))) throw new Error('Server Pulse 기록 파일이 아니에요');
             migrateRatings(incoming.ratings);
             if (Array.isArray(incoming.gens)) repairGens({ gens: incoming.gens, ratings: incoming.ratings || [], repaired170: incoming.repaired170 });
+            await rekeyProbes(incoming);
             for (const k of ['gens', 'pings', 'ratings', 'probes']) {
                 if (!Array.isArray(incoming[k])) continue;
                 const seen = new Set(data[k].map(x => `${x.t}|${x.key ?? x.target}`));
