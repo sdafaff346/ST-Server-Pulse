@@ -144,8 +144,11 @@ function takeLostGen() {
     } catch { /* optional */ }
 }
 
+let cleaned = false; // 1.8.0: after "clean extension data" nothing is written again until the page reloads
+
 function saveData() {
     clearTimeout(saveTimer);
+    if (cleaned) return;
     saveTimer = setTimeout(async () => {
         for (const k of Object.keys(CAP)) {
             if (data[k].length > CAP[k]) data[k] = data[k].slice(-CAP[k]);
@@ -1515,7 +1518,7 @@ export function predict(d, settings, key, now) {
     if (relayInfo) reasons.push(...relayInfo.notes);
     if (limit) {
         const ra = limit.retryAfter ? ` · 서버가 ${fmtMin(limit.retryAfter / 60)} 뒤에 다시 하라고 했어요` : '';
-        reasons.push(`내 키 한도 초과로 막혀 있어요${limit.limitWhy ? ` (${limit.limitWhy})` : ''}. 서버 문제가 아니라서 예측에는 안 넣어요. 하루 한도는 보통 UTC 0시(한국 오전 9시)에 풀려요${ra}`);
+        reasons.push(`내 키 한도 초과로 막혀 있어요${limit.limitWhy ? ` (${limit.limitWhy})` : ''}. 서버 문제가 아니라서 예측에는 안 넣어요. 하루 한도는 보통 ${/^(vertexai|makersuite)\//.test(key) || relayOfKey(key) ? '미국 태평양 시간 자정(한국 오후 4~5시)' : 'UTC 0시(한국 오전 9시)'}에 풀려요${ra}`);
     }
 
     let recovery = null;
@@ -1736,6 +1739,7 @@ function noteToast(n) {
     if (!n.classList.contains('toast-error')) return;
     const title = (n.querySelector('.toast-title')?.innerText || '').trim();
     const msg = (n.querySelector('.toast-message')?.innerText || n.innerText || '').replace(/\s+/g, ' ').trim();
+    if (title === PROBE_FAIL_TITLE) return; // 1.8.0: our own "probe failed" toast is not about this generation
     pending.error = true;
     // Toasts from the API path have titles like "Chat Completion API", "API returned an error", "Text generation error".
     // Others (another extension, "Mandatory prompts exceed the context size") are local problems.
@@ -1838,6 +1842,8 @@ async function checkRelayHealth(r) {
 }
 
 async function runPings() {
+    // 1.8.0: a phone cuts the network of background tabs, which was recorded as "no answer"
+    if (document.visibilityState === 'hidden') return;
     const s = getSettings();
     data.lastPingAt = Date.now();
     const jobs = [];
@@ -2057,6 +2063,7 @@ async function runExternal({ manual = false } = {}) {
         updateExtStatusLine();
     } finally {
         extRunning = false;
+        paintDash();
     }
     if (manual) {
         if (!result.kind) toastr.info('지금 연결(NanoGPT·Vertex AI·Gemini 중계가 아님)은 공개 상태 정보가 없어요.', 'Server Pulse');
@@ -2070,7 +2077,7 @@ async function runExternal({ manual = false } = {}) {
 function extStatusText(key = connKey()) {
     const s = getSettings();
     const nano = nanoModelOf(key);
-    const proxyHint = s.extUseProxy ? '' : ' · 아래 "CORS 프록시로 다시 시도"를 켜면 될 수도 있어요';
+    const proxyHint = s.extUseProxy ? '' : ' · 설정의 "실리태번 CORS 프록시로 다시 시도"를 켜면 될 수도 있어요';
     if (nano) {
         const st = data.ext.nano[key];
         if (!st) return s.extStatus ? 'NanoGPT: 아직 안 불러왔어요' : 'NanoGPT: 꺼져 있어요';
@@ -2149,6 +2156,7 @@ async function checkNanoLimit(rec) {
 // ---------------------------------------------------------------- API probe
 
 let probeRunning = false;
+const PROBE_FAIL_TITLE = 'API 측정 실패';
 const DEFAULT_PROBE_SYSTEM = 'This is an automated server health check. Reply with exactly: OK';
 const DEFAULT_PROBE_USER = 'ping';
 
@@ -2258,6 +2266,7 @@ async function runProbe({ manual = false } = {}) {
         else error = msg.slice(0, 200);
     } finally {
         probeRunning = false;
+        paintDash();
     }
     // A filtered reply still proves the server is up
     const ok = cls === 'ok' || cls === 'blocked';
@@ -2267,7 +2276,7 @@ async function runProbe({ manual = false } = {}) {
     refreshBadge();
     if (manual) {
         if (ok) toastr.success(`API 응답 ${fmtMs(rec.ms)}${via ? ` (${via} 경유)` : ''}`, 'Server Pulse');
-        else toastr.error(`${CLASS_LABEL[cls] || ''}: ${error || '응답 없음'}`, 'API 측정 실패');
+        else toastr.error(`${CLASS_LABEL[cls] || ''}: ${error || '응답 없음'}`, PROBE_FAIL_TITLE);
     }
     return rec;
 }
@@ -2293,11 +2302,16 @@ function addRating(input, source = 'manual', mesDate = null) {
     let gen = null;
     if (mesDate != null) {
         gen = data.gens.filter(g => g.mesDate === String(mesDate)).at(-1) || null;
-        data.ratings = data.ratings.filter(r => r.mesDate !== String(mesDate));
+        data.ratings = data.ratings.filter(r => r.mesDate !== String(mesDate) && !(gen && r.genT === gen.t));
     } else {
         const last = lastGenFor(connKey());
         // Tie the rating to the reply it is about, if that reply was recent
         if (last && now - last.t < 2 * HOUR) gen = last;
+        // 1.8.0: pressing again changes the rating instead of adding another one. "No reply" may be about a
+        // later attempt, so it leaves a rating made on the message itself alone.
+        if (gen) data.ratings = data.ratings.filter(r => r.genT !== gen.t || (cat === 'noreply' && r.source === 'message'));
+        else data.ratings = data.ratings.filter(r => r.genT || r.mesDate || r.key !== connKey() || now - r.t > 2 * MIN); // changed my mind right away
+        if (gen?.mesDate && cat !== 'noreply') mesDate = gen.mesDate;
     }
     const rec = { t: gen ? gen.t : now, key: gen ? gen.key : connKey(), cat, genT: gen?.t, source };
     if (mesDate != null) rec.mesDate = String(mesDate);
@@ -2305,11 +2319,18 @@ function addRating(input, source = 'manual', mesDate = null) {
     data.lastPromptAt = now;
     saveData();
     refreshBadge();
+    markRatedMessages();
     return cat;
 }
 
-function rateButtonsHtml() {
-    return Object.entries(RATE).map(([id, r]) => `<button class="sp-rate-btn sp-r-${id} menu_button" data-cat="${id}" title="${esc(r.desc)}"><span class="sp-r-emoji">${r.emoji}</span>${esc(r.label)}</button>`).join('');
+/** What the latest reply was rated, if it was. */
+function lastRatingCat() {
+    const last = lastGenFor(connKey());
+    return last && Date.now() - last.t < 2 * HOUR ? data.ratings.filter(r => r.genT === last.t).at(-1)?.cat : null;
+}
+
+function rateButtonsHtml(current = null) {
+    return Object.entries(RATE).map(([id, r]) => `<button type="button" class="sp-rate-btn sp-r-${id}${current === id ? ' sp-on' : ''}" data-cat="${id}" title="${esc(r.desc)}"><span>${r.emoji}</span>${esc(r.label)}</button>`).join('');
 }
 
 function showRatingPrompt() {
@@ -2318,8 +2339,7 @@ function showRatingPrompt() {
     saveData();
     const html = `<div class="sp-prompt">방금 답장 어땠어요? <small>(${esc(prettyKey(connKey()))})</small>
         <div class="sp-rates">${rateButtonsHtml()}</div>
-        <div class="sp-legend">안 옴 = 안 오거나 끝없이 기다림 · 캐붕·고장 = 왔는데 망가짐 · 노잼 = 멀쩡한데 재미없음 · 그럭저럭 = 무난하게 볼만함</div>
-        <button class="sp-skip menu_button">건너뛰기</button></div>`;
+        <button type="button" class="sp-skip sp-btn">건너뛰기</button></div>`;
     ratingToast = toastr.info(html, 'Server Pulse', {
         escapeHtml: false, timeOut: 90_000, extendedTimeOut: 30_000, tapToDismiss: false, closeButton: true,
         onHidden: () => { ratingToast = null; },
@@ -2389,10 +2409,12 @@ function ratingForMessage(mesId) {
 
 /** Shows the chosen emoji on messages that already have a rating. */
 function markRatedMessages() {
+    const chat = SillyTavern.getContext().chat;
+    const byDate = new Map(data.ratings.filter(r => r.mesDate != null && RATE[r.cat]).map(r => [r.mesDate, r]));
     document.querySelectorAll('#chat .mes[mesid]').forEach(mes => {
         const btn = mes.querySelector('.sp_mes_rate');
         if (!btn) return;
-        const r = ratingForMessage(Number(mes.getAttribute('mesid')));
+        const r = byDate.get(String(chat?.[Number(mes.getAttribute('mesid'))]?.send_date));
         btn.classList.toggle('sp-rated', !!r);
         if (r) {
             btn.dataset.emoji = RATE[r.cat].emoji;
@@ -2417,7 +2439,7 @@ function toggleMesBar(btn) {
     const current = ratingForMessage(Number(mes.getAttribute('mesid')));
     const bar = document.createElement('div');
     bar.className = 'sp-mes-bar';
-    bar.innerHTML = `<span class="sp-mes-q">이 답장은?</span>${MES_RATE.map(id => `<button class="menu_button sp-mes-pick sp-r-${id}${current?.cat === id ? ' sp-on' : ''}" data-cat="${id}" title="${esc(RATE[id].desc)}"><span class="sp-r-emoji">${RATE[id].emoji}</span>${esc(RATE[id].label)}</button>`).join('')}<button class="menu_button sp-mes-x" title="닫기">✕</button>`;
+    bar.innerHTML = `<span class="sp-mes-q">이 답장은?</span>${MES_RATE.map(id => `<button type="button" class="sp-mes-pick sp-r-${id}${current?.cat === id ? ' sp-on' : ''}" data-cat="${id}" title="${esc(RATE[id].desc)}"><span>${RATE[id].emoji}</span>${esc(RATE[id].label)}</button>`).join('')}<button type="button" class="sp-mes-x" title="닫기" aria-label="닫기">✕</button>`;
     const anchor = mes.querySelector('.mes_text');
     (anchor?.parentElement || mes).insertBefore(bar, anchor ? anchor.nextSibling : null);
 }
@@ -2428,19 +2450,36 @@ function onMesBarPick(btn) {
     if (!msg) return;
     const cat = addRating(btn.dataset.cat, 'message', msg.send_date ?? `t${Date.now()}`);
     closeMesBars();
-    markRatedMessages();
     if (cat) toastr.success(`${RATE[cat].emoji} ${esc(RATE[cat].label)}(으)로 기록했어요.`, '', { timeOut: 1500 });
 }
 
-// ---------------------------------------------------------------- UI: badge & dashboard
+// ---------------------------------------------------------------- UI: colours, badge & dashboard
+
+/** 1.8.0: our panels use their own light or dark colours. Which one: light text on the theme = dark panels. */
+function syncTone() {
+    const c = (getComputedStyle(document.body).color.match(/[\d.]+/g) || []).map(Number);
+    const light = c.length >= 3 && (c[0] * 299 + c[1] * 587 + c[2] * 114) / 1000 < 128;
+    document.documentElement.dataset.spTone = light ? 'light' : 'dark';
+}
+
+let badgeTimer = null;
+
+/** Settings events come in bursts: predict once after the last one. */
+function queueBadge() {
+    clearTimeout(badgeTimer);
+    badgeTimer = setTimeout(refreshBadge, 250);
+}
 
 function refreshBadge() {
     const s = getSettings();
     let el = document.getElementById('sp_badge');
-    if (!s.enabled || !s.showBadge) {
-        el?.remove();
-        return;
-    }
+    const show = s.enabled && s.showBadge;
+    if (!show) el?.remove();
+    if (!show && !document.getElementById('sp_dash')) return;
+    syncTone();
+    const p = predict(data, s, connKey(), Date.now());
+    paintDash(p);
+    if (!show) return;
     if (!el) {
         el = document.createElement('div');
         el.id = 'sp_badge';
@@ -2451,184 +2490,318 @@ function refreshBadge() {
     }
     // Keep it the last child of body so later overlays from themes do not end up on top of it
     if (el.parentElement !== document.body || document.body.lastElementChild !== el) document.body.appendChild(el);
-    const p = predict(data, s, connKey(), Date.now());
     el.className = `sp-badge sp-pos-${s.badgePos || 'top-right'} ${p.label.cls}`;
+    el.style.setProperty('--sp-v', p.pReply == null ? 0 : Math.round(p.pReply * 100));
     // Worry first: my key's limit, then an outage (mine or announced), then reply quality
     const flag = p.limit ? '🔒' : (p.outage || p.incident) ? '⚠️' : p.relay?.problem ? '🔧' : p.mood?.emoji || '';
-    el.innerHTML = `<span class="sp-dot"></span>${p.pReply == null ? '?' : pct(p.pReply)}${flag ? `<span class="sp-mood">${flag}</span>` : ''}`;
-    el.title = `지금 보내면 답장이 올 확률 ${p.pReply == null ? '-' : pct(p.pReply)}${p.range ? ` (${Math.round(p.range.lo * 100)}~${Math.round(p.range.hi * 100)}%)` : ''}`
-        + `${p.pGood == null ? '' : ` · 좋은 답장일 확률 ${pct(p.pGood)}`} · 종합 ${p.label.text}${p.labelWhy ? ` (${p.labelWhy})` : ''} · 신뢰도 ${p.confidence}\n${p.reasons.join('\n')}\n클릭하면 자세히`;
+    el.innerHTML = `<span class="sp-ring"></span><b>${p.pReply == null ? '?' : pct(p.pReply)}</b>${flag ? `<span class="sp-mood">${flag}</span>` : ''}`;
+    el.title = `${verdictOf(p).head}\n${p.reasons.join('\n')}\n클릭하면 자세히`;
+    el.setAttribute('aria-label', `서버 상태: ${p.pReply == null ? '기록 없음' : `답장이 올 확률 ${pct(p.pReply)}`}. 대시보드 열기`);
 }
 
-function statsTable(now) {
-    const byKey = new Map();
-    for (const g of data.gens.filter(x => now - x.t <= DAY && !x.stopped && !x.ghost)) {
-        if (!byKey.has(g.key)) byKey.set(g.key, []);
-        byKey.get(g.key).push(g);
+/** The one-line answer to "should I send now?". */
+function verdictOf(p) {
+    if (p.limit) return { head: '내 키 한도가 찼어요', sub: '서버 문제가 아니에요. 한도가 풀리면 다시 보내세요.' };
+    if (p.pReply == null) return { head: '아직 기록이 없어요', sub: '답장을 몇 번 받으면 예측이 시작돼요.' };
+    if (p.outage || p.incident) return { head: '지금은 장애 중으로 보여요', sub: p.outage ? `보통 ${fmtMin(p.outage.moreMin)} 정도 더 가요.` : 'Google이 장애를 공지했어요.' };
+    const head = p.pReply >= 0.85 ? '지금 보내도 괜찮아요' : p.pReply >= 0.65 ? '보내 볼 만해요' : p.pReply >= 0.4 ? '조금 기다리는 게 좋아요' : '지금은 쉬었다 보내세요';
+    return { head, sub: p.labelWhy ? `${p.labelWhy}.`.replace('..', '.') : '' };
+}
+
+const DASH_TABS = { hours: '시간대', quality: '답장 질', log: '기록', links: '연결', proof: '예측 성적' };
+const DAYS = ['일', '월', '화', '수', '목', '금', '토'];
+/** What the open dashboard shows; survives repaints. hour: -1 = now, else index into the forecast. */
+let dash = { tab: 'hours', hour: -1, cell: null, more: false, p: null };
+
+const emptyHtml = text => `<p class="sp-empty">${text}</p>`;
+const clock = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+/** One record line: name, value on the right, a bar, then small facts. Fits a phone without sideways scrolling. */
+function rowHtml({ name, value = '', frac = null, cls = 'sp-none', bar = '', facts = [] }) {
+    const track = bar || (frac == null ? '' : `<div class="sp-track"><i class="${cls}" style="width:${Math.round(frac * 100)}%"></i></div>`);
+    const f = facts.filter(Boolean);
+    return `<li class="sp-row"><div class="sp-row-top"><span class="sp-row-name">${name}</span><b class="sp-row-val ${cls}">${value}</b></div>${track}${f.length ? `<div class="sp-facts">${f.map(x => `<span>${x}</span>`).join('')}</div>` : ''}</li>`;
+}
+const listHtml = rows => `<ul class="sp-list">${rows.join('')}</ul>`;
+/** Colour for a plain success rate (no quality in it). */
+const rateCls = r => (r == null ? 'sp-none' : r >= 0.95 ? 'sp-great' : r >= 0.85 ? 'sp-good' : r >= 0.65 ? 'sp-mid' : r >= 0.4 ? 'sp-bad' : 'sp-awful');
+
+function groupBy(items, field) {
+    const m = new Map();
+    for (const x of items) {
+        if (!m.has(x[field])) m.set(x[field], []);
+        m.get(x[field]).push(x);
     }
-    if (!byKey.size) return '<p class="sp-muted">최근 24시간 생성 기록이 없어요.</p>';
-    const rows = [...byKey].map(([k, gs]) => {
-        const c = cls => gs.filter(g => outcomeOf(g) === cls).length;
-        const ok = gs.filter(g => outcomeOf(g) === 'ok');
-        const counted = gs.filter(g => FAIL_WEIGHT[outcomeOf(g)] != null);
-        const rate = counted.length ? Math.round((1 - counted.reduce((x, g) => x + FAIL_WEIGHT[outcomeOf(g)], 0) / counted.length) * 100) : '-';
-        const ttft = median(ok.map(g => g.ttft));
-        return `<tr><td>${esc(prettyKey(k))}</td><td>${gs.length}</td><td>${rate}%</td><td>${c('quota')}</td><td>${c('overload') + c('network') + c('cut')}</td><td>${c('empty') + c('hang')}</td><td>${ttft != null ? fmtMs(ttft) : fmtMs(median(ok.map(g => g.ms)))}</td></tr>`;
-    }).join('');
-    return `<table class="sp-table"><tr><th>연결</th><th>생성</th><th>답장 옴</th><th>429</th><th>5xx·끊김</th><th>빈 답장·대기</th><th>첫 글자</th></tr>${rows}</table>
-        <p class="sp-muted">빈 답장과 무한 대기(오래 기다리다 멈춤)도 "답장 안 옴"으로 쳐요. 안전 필터 차단은 조금만 반영해요.</p>`;
+    return [...m];
 }
 
-function qualityTable(now) {
-    const byKey = new Map();
-    for (const r of data.ratings.filter(x => now - x.t <= 14 * DAY)) {
-        if (!byKey.has(r.key)) byKey.set(r.key, { noreply: 0, broken: 0, dull: 0, soso: 0, good: 0 });
-        byKey.get(r.key)[r.cat] = (byKey.get(r.key)[r.cat] || 0) + 1;
-    }
-    if (!byKey.size) return '<p class="sp-muted">아직 평가가 없어요. 답장이 온 뒤 가끔 물어볼게요. 위 버튼으로 바로 남겨도 돼요.</p>';
-    const rows = [...byKey].map(([k, c]) => {
-        const total = c.broken + c.dull + c.soso + c.good;
-        const bar = total ? `<div class="sp-qbar">${QUALITY.map(q => `<span class="sp-q-${q}" style="flex:${c[q]}" title="${RATE[q].label} ${c[q]}"></span>`).join('')}</div>` : '';
-        return `<tr><td>${esc(prettyKey(k))}${bar}</td><td>${c.noreply}</td><td>${c.broken}</td><td>${c.dull}</td><td>${c.soso}</td><td>${c.good}</td></tr>`;
-    }).join('');
-    return `<table class="sp-table"><tr><th>연결 (14일)</th><th>🚫 안 옴</th><th>💥 캐붕</th><th>😐 노잼</th><th>🙂 그럭저럭</th><th>😊 좋음</th></tr>${rows}</table>`;
-}
-
-function recentFailures(now) {
-    const fails = data.gens.filter(g => now - g.t <= DAY && !g.stopped && !g.ghost && (outcomeOf(g) !== 'ok' || g.sus || g.masked)).slice(-6).reverse();
-    if (!fails.length) return '';
-    return `<ul class="sp-fails">${fails.map(g => {
-        const c = outcomeOf(g);
-        const tag = c !== 'ok' ? `<span class="sp-fail-tag sp-f-${c}">${esc(CLASS_LABEL[c] || c)}</span>`
-            : g.sus ? '<span class="sp-fail-tag sp-f-broken">망가져 보임</span>'
-                : `<span class="sp-fail-tag sp-f-masked">${esc(CLASS_LABEL.masked)}</span>`;
-        const tries = g.relay?.tries ? `중계 ${g.relay.tries}번 시도` : g.relay?.rounds > 1 ? `중계 ${g.relay.rounds}번 돌림` : '';
-        const note = c === 'ok' ? (g.sus || (g.masked ? `${fmtMs(g.ttft ?? g.ms)} 걸림` : '')) : [g.err, tries].filter(Boolean).join(' · ');
-        return `<li>${tag} ${new Date(g.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}${note ? ` <small>${esc(note)}</small>` : ''}</li>`;
-    }).join('')}</ul>`;
-}
-
-function pingTable(now) {
-    const byT = new Map();
-    for (const p of data.pings.filter(x => now - x.t <= DAY)) {
-        if (!byT.has(p.target)) byT.set(p.target, []);
-        byT.get(p.target).push(p);
-    }
-    if (!byT.size) return '<p class="sp-muted">핑 기록이 없어요. 설정에서 핑 대상을 추가할 수 있어요.</p>';
-    const rows = [...byT].map(([name, ps]) => {
-        const last = ps.at(-1);
-        const up = ps.filter(p => p.ok).length / ps.length;
-        return `<tr><td>${esc(name)}</td><td>${last.ok ? '<span class="sp-up">응답</span>' : '<span class="sp-down">무응답</span>'}</td><td>${Math.round(up * 100)}%</td><td>${fmtMs(median(ps.filter(p => p.ok).map(p => p.ms)))}</td></tr>`;
-    }).join('');
-    return `<table class="sp-table"><tr><th>대상</th><th>마지막</th><th>24시간 가동률</th><th>지연(중앙값)</th></tr>${rows}</table>`;
-}
-
-function probeTable(now) {
-    const byKey = new Map();
-    for (const p of (data.probes || []).filter(x => now - x.t <= DAY)) {
-        if (!byKey.has(p.key)) byKey.set(p.key, []);
-        byKey.get(p.key).push(p);
-    }
-    if (!byKey.size) return '<p class="sp-muted">API 측정 기록이 없어요. 최근에 실제 생성이 있었으면 측정을 건너뛰어요.</p>';
-    const rows = [...byKey].map(([k, ps]) => {
-        const last = ps.at(-1);
-        const ok = ps.filter(p => p.ok);
-        const lastTxt = last.ok ? '<span class="sp-up">성공</span>' : `<span class="sp-down" title="${esc(last.error)}">${esc(CLASS_LABEL[last.cls] || '실패')}</span>`;
-        return `<tr><td>${esc(prettyKey(k))}${last.via ? `<br><small>${esc(last.via)} 경유</small>` : ''}</td><td>${ps.length}</td><td>${Math.round(ok.length / ps.length * 100)}%</td><td>${fmtMs(median(ok.map(p => p.ms)))}</td><td>${lastTxt}</td></tr>`;
-    }).join('');
-    return `<table class="sp-table"><tr><th>연결</th><th>측정</th><th>성공률</th><th>응답(중앙값)</th><th>마지막</th></tr>${rows}</table>`;
-}
-
-function forecastHtml(p) {
-    const bars = p.forecast.map(f => {
+/** The next 24 hours as a clock face, "now" at the top. Bar length = chance of a reply, colour = overall verdict. */
+function dialHtml(p) {
+    const R0 = 66;
+    const R1 = 104;
+    const at = (r, deg) => { const a = (deg - 90) * Math.PI / 180; return `${(130 + r * Math.cos(a)).toFixed(1)} ${(130 + r * Math.sin(a)).toFixed(1)}`; };
+    const wedge = (r, i) => { const a = i * 15 + 1.5; const b = (i + 1) * 15 - 1.5; return `M${at(R0, a)}L${at(r, a)}A${r} ${r} 0 0 1 ${at(r, b)}L${at(R0, b)}A${R0} ${R0} 0 0 0 ${at(R0, a)}Z`; };
+    const bars = p.forecast.map((f, i) => `<g class="sp-hour ${labelFor(f.score).cls}${dash.hour === i ? ' sp-on' : ''}" data-act="hour:${i}"><path class="sp-hour-bg" d="${wedge(R1, i)}"/>${f.reply == null ? '' : `<path class="sp-hour-v" d="${wedge(Math.round(R0 + 4 + (R1 - R0 - 4) * f.reply), i)}"/>`}</g>`).join('');
+    const labels = p.forecast.map((f, i) => {
         const h = new Date(f.t).getHours();
-        const lab = labelFor(f.score);
-        const height = f.reply == null ? 6 : Math.max(4, Math.round(f.reply * 100));
-        const why = f.quota >= 0.15 ? ' · 429 잦음' : f.overload >= 0.15 ? ' · 과부하 잦음' : f.hang >= 0.15 ? ' · 빈 답장·대기 잦음' : '';
-        const q = ` · 좋음 ${pct(f.dist.good)} / 그럭저럭 ${pct(f.dist.soso)} / 노잼 ${pct(f.dist.dull)} / 캐붕 ${pct(f.dist.broken)}`;
-        const mood = f.qneff >= 2 ? qualityMood(f.dist, true) : null;
-        return `<div class="sp-bar-col" title="${h}시: ${f.reply == null ? '기록 없음' : `답장 올 확률 ${pct(f.reply)}${why}${f.qneff >= 2 ? q : ''}`}">
-            ${mood && mood.key !== 'good' && mood.key !== 'soso' ? `<div class="sp-bar-mood">${mood.emoji}</div>` : ''}
-            <div class="sp-bar ${lab.cls}" style="height:${height}%"></div><div class="sp-bar-h">${h % 3 === 0 ? h : ''}</div></div>`;
+        if (h % 3) return '';
+        const [x, y] = at(117, i * 15 + 7.5).split(' ');
+        return `<text x="${x}" y="${y}">${h}</text>`;
     }).join('');
-    const known = p.forecast.filter(f => f.reply != null);
-    let tip = '생성하거나 API 측정이 쌓이면 시간대별 예측이 나와요. 답장 질(캐붕·노잼)은 평가가 쌓이면 반영돼요.';
-    if (known.length >= 3) {
-        const best = [...known].sort((a, b) => b.score - a.score).slice(0, 3).map(f => `${new Date(f.t).getHours()}시`);
-        const worst = [...known].sort((a, b) => a.score - b.score)[0];
-        let worstWhy = '';
-        if (worst.reply < 0.8) worstWhy = worst.quota >= 0.15 ? `429 ${pct(1 - worst.reply)}` : worst.overload >= 0.15 ? `과부하 ${pct(1 - worst.reply)}` : `답장 안 옴 ${pct(1 - worst.reply)}`;
-        else if (worst.qneff >= 2 && worst.dist.broken >= 0.25) worstWhy = `캐붕 ${pct(worst.dist.broken)}`;
-        else if (worst.qneff >= 2 && worst.dist.dull >= 0.45) worstWhy = `노잼 ${pct(worst.dist.dull)}`;
-        tip = `잘 될 것 같은 시간: <b>${best.join(', ')}</b>${worstWhy ? ` · 피하면 좋은 시간: <b>${new Date(worst.t).getHours()}시</b> (${worstWhy})` : ''}`;
+    const f = p.forecast[dash.hour];
+    const reply = f ? f.reply : p.pReply;
+    const cls = f ? labelFor(f.score).cls : p.label.cls;
+    const text = f ? hourText(f) : '지금';
+    return `<div class="sp-dial" role="slider" tabindex="0" data-focus="dial" aria-label="앞으로 24시간 답장이 올 확률" aria-valuemin="-1" aria-valuemax="23" aria-valuenow="${dash.hour}" aria-valuetext="${esc(text)} ${reply == null ? '기록 없음' : pct(reply)}">
+        <svg viewBox="0 0 260 260" aria-hidden="true">${bars}<path class="sp-nowmark" d="M130 ${130 - R1 - 4}l-5 -8h10z"/><g class="sp-hourlab">${labels}</g></svg>
+        <div class="sp-dial-mid ${cls}" data-act="hour:-1"><span>${f ? `${new Date(f.t).getHours()}시` : '지금'}</span><strong>${reply == null ? '?' : Math.round(reply * 100)}${reply == null ? '' : '<small>%</small>'}</strong></div>
+    </div>`;
+}
+
+function hourText(f) {
+    const now = new Date();
+    const d = new Date(f.t);
+    return `${d.getDate() === now.getDate() ? '오늘' : '내일'} ${d.getHours()}시`;
+}
+
+/** About the tapped hour, or when to send. */
+function dialNote(p) {
+    const f = p.forecast[dash.hour];
+    if (f) {
+        if (f.reply == null) return '아직 이 시간대 기록이 없어요.';
+        const why = f.quota >= 0.15 ? '429가 잦아요.' : f.overload >= 0.15 ? '과부하가 잦아요.' : f.hang >= 0.15 ? '빈 답장과 무한 대기가 잦아요.' : '';
+        const q = f.qneff >= 2 ? `답장이 오면 ${QUALITY.slice().reverse().map(k => `${RATE[k].emoji} ${pct(f.dist[k])}`).join(' ')}` : '';
+        return `${why} ${q}`.trim();
     }
-    return `<div class="sp-forecast">${bars}</div><div class="sp-tip">${tip}</div>`;
+    const known = p.forecast.filter(x => x.reply != null);
+    if (known.length < 3) return '기록이 쌓이면 어느 시간이 나은지 알려 드려요.';
+    const sorted = [...known].sort((a, b) => b.score - a.score);
+    const worst = sorted.at(-1);
+    // Nearly equal hours: naming a "best" one would be noise
+    if (sorted[0].score - worst.score < 0.25) return '지금 기록으로는 시간대별 차이가 거의 없어요.';
+    const best = sorted.slice(0, 3).sort((a, b) => a.t - b.t).map(x => `${new Date(x.t).getHours()}시`).join(', ');
+    let why = '';
+    if (worst.reply < 0.8) why = `${worst.quota >= 0.15 ? '429' : worst.overload >= 0.15 ? '과부하' : '답장 안 옴'} ${pct(1 - worst.reply)}`;
+    else if (worst.qneff >= 2 && worst.dist.broken >= 0.25) why = `캐붕 ${pct(worst.dist.broken)}`;
+    else if (worst.qneff >= 2 && worst.dist.dull >= 0.45) why = `노잼 ${pct(worst.dist.dull)}`;
+    return `<b>${best}</b>가 잘 될 것 같아요.${why ? ` <b>${new Date(worst.t).getHours()}시</b>는 피하는 게 좋아요 (${why}).` : ''}`;
 }
 
-/** 1.7.0: which predictor did best on this connection's own records. Shown from 15 records. */
-function blendHtml(p) {
-    const b = p.blend;
-    if (!b || b.scored < 15) return '';
-    const rows = Object.entries(b.w).sort((x, y) => y[1] - x[1])
-        .map(([k, w]) => `<tr><td>${esc(BLEND_LABEL[k])}</td><td>${pct(w)}</td><td>${b.loss[k].toFixed(3)}</td></tr>`).join('');
-    return `<table class="sp-table"><tr><th>예측 방식</th><th>지금 비중</th><th>틀린 정도</th></tr>${rows}</table>
-        <p class="sp-muted">이 연결의 지난 기록 ${b.scored}번을 하나씩 다시 맞혀 보고, 잘 맞힌 방식을 더 믿어요. 섞은 예측의 틀린 정도는 ${b.loss.mix.toFixed(3)}이에요 (0이 완벽).</p>`;
-}
-
-/** 1.6.0: past predictions next to what happened (all connections, 30 days). */
-function calibrationHtml(p, now) {
-    const pairs = calibrationPairs(data, now);
-    if (!getSettings().calibrate) return '<p class="sp-muted">설정에서 "지난 예측으로 스스로 보정"이 꺼져 있어요.</p>';
-    if (pairs.length < 5) return `<p class="sp-muted">1.6.0부터 보내기 직전 예측을 같이 기록해요. 생성이 20번쯤 쌓이면 예측이 실제로 맞았는지 보여 주고, 틀린 만큼 스스로 보정해요. (지금 ${pairs.length}번)</p>`;
-    const cal = p.cal || fitCalibration(pairs);
-    const rows = cal.bins.map(b => `<tr><td>${Math.round(b.lo * 100)}~${Math.min(100, Math.round(b.hi * 100))}%</td><td>${b.n}</td><td>${pct(b.pred)}</td><td>${pct(b.real)}</td></tr>`).join('');
-    const brier = cal.brierRaw != null ? `틀린 정도(브라이어 점수, 0이 완벽·0.25가 동전 던지기) ${cal.brierRaw.toFixed(3)}${cal.active ? ` → 보정 후 ${cal.brierCal.toFixed(3)}` : ''}` : '';
-    const state = cal.n < 20 ? `기록이 ${cal.n}번이라 아직 보정하지 않아요 (20번부터).`
-        : cal.active ? '지난 결과에 맞춰 확률을 보정하고 있어요.' : '보정해도 더 나아지지 않아서 그대로 써요.';
-    return `<table class="sp-table"><tr><th>예측했던 확률</th><th>횟수</th><th>예측 평균</th><th>실제로 온 비율</th></tr>${rows}</table>
-        <p class="sp-muted">${state} ${brier}</p>`;
+function qualityBar(counts, big = false) {
+    return `<div class="sp-qbar${big ? ' sp-big' : ''}">${QUALITY.slice().reverse().filter(q => counts[q] > 0).map(q => `<i class="sp-r-${q}" style="flex:${counts[q]}"></i>`).join('')}</div>`;
 }
 
 function heatmapHtml(now, s, key) {
-    const cells = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => ({ sw: 0, sf: 0 })));
+    const cells = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => ({ sw: 0, sf: 0, n: 0 })));
     for (const e of serverEvents(data, key, now)) {
         const d = new Date(e.t);
         const w = decay(now - e.t, s.halfLifeDays || 21) * e.bw;
         const c = cells[d.getDay()][d.getHours()];
         c.sw += w;
         c.sf += w * e.fail;
+        c.n++;
     }
-    const days = ['일', '월', '화', '수', '목', '금', '토'];
-    const rows = cells.map((row, di) => `<div class="sp-hm-row"><span class="sp-hm-day">${days[di]}</span>${row.map((c, h) => {
-        const succ = c.sw ? 1 - c.sf / c.sw : null;
-        return `<span class="sp-hm-cell ${labelFor(succ == null ? null : scoreFrom(succ, null, null)).cls}" title="${days[di]} ${h}시: ${succ == null ? '-' : `답장 옴 ${pct(succ)}`}"></span>`;
-    }).join('')}</div>`).join('');
-    return `<div class="sp-heatmap">${rows}<div class="sp-hm-row"><span class="sp-hm-day"></span>${Array.from({ length: 24 }, (_, h) => `<span class="sp-hm-lab">${h % 6 === 0 ? h : ''}</span>`).join('')}</div></div>`;
+    const rate = c => (c.sw ? 1 - c.sf / c.sw : null);
+    const rows = cells.map((row, di) => `<span class="sp-hm-day">${DAYS[di]}</span>${row.map((c, h) => {
+        const id = `${di}-${h}`;
+        // Few records = paler, so one lucky reply does not look like a sure thing
+        const o = c.sw ? clamp(0.35 + c.sw / 4, 0.35, 1).toFixed(2) : 1;
+        return `<i class="${c.sw ? rateCls(rate(c)) : 'sp-hm-0'}${dash.cell === id ? ' sp-on' : ''}" style="opacity:${dash.cell === id ? 1 : o}" data-act="cell:${id}"></i>`;
+    }).join('')}`).join('');
+    const [cd, ch] = (dash.cell || '').split('-').map(Number);
+    const c = dash.cell ? cells[cd][ch] : null;
+    const note = !c ? '칸을 누르면 그 시간의 기록을 볼 수 있어요. 옅은 칸은 기록이 적어요.'
+        : `<b>${DAYS[cd]}요일 ${ch}시</b> ${c.n ? `답장이 온 비율 ${pct(rate(c))} (기록 ${c.n}건)` : '아직 기록이 없어요.'}`;
+    return `<div class="sp-heat" role="group" tabindex="0" data-focus="heat" aria-label="요일과 시간별 답장이 온 비율. 방향키로 움직여요">${rows}<span></span>${Array.from({ length: 24 }, (_, h) => `<span class="sp-hm-lab">${h % 6 === 0 ? h : ''}</span>`).join('')}</div>
+        <p class="sp-note" aria-live="polite">${note}</p>`;
+}
+
+function hoursTab(p, now, s, key) {
+    return `<h4>요일과 시간별 답장이 온 비율</h4>${heatmapHtml(now, s, key)}`;
+}
+
+function qualityTab(p, now) {
+    const d = p.quality.dist;
+    const legend = QUALITY.slice().reverse().map(q => `<span><i class="sp-r-${q}"></i>${RATE[q].label} <b>${pct(d[q])}</b></span>`).join('');
+    const rows = groupBy(data.ratings.filter(x => now - x.t <= 14 * DAY), 'key').map(([k, rs]) => {
+        const c = Object.fromEntries(Object.keys(RATE).map(id => [id, rs.filter(r => r.cat === id).length]));
+        const came = QUALITY.reduce((n, q) => n + c[q], 0);
+        return rowHtml({
+            name: esc(prettyKey(k)), value: `${rs.length}개`, bar: came ? qualityBar(c) : '',
+            facts: Object.keys(RATE).reverse().filter(id => c[id]).map(id => `${RATE[id].emoji} ${RATE[id].label} ${c[id]}`),
+        });
+    });
+    return `<h4>지금 답장이 온다면</h4>${qualityBar(d, true)}<div class="sp-legend">${legend}</div>
+        <p class="sp-note">${p.quality.rated ? `평가와 자동 감지 ${p.qualityEvents}건으로 계산했어요.` : '아직 평가가 없어서 기본값이에요. 답장을 평가하면 내 기준에 맞춰져요.'}</p>
+        <h4>연결별 내 평가, 최근 14일</h4>${rows.length ? listHtml(rows) : emptyHtml('아직 평가가 없어요. AI 메시지의 연필 옆 단추나 위의 평가 버튼으로 남겨 보세요.')}`;
+}
+
+function logTab(p, now) {
+    const day = data.gens.filter(g => now - g.t <= DAY && !g.stopped && !g.ghost);
+    const rows = groupBy(day, 'key').map(([k, gs]) => {
+        const c = (...cls) => gs.filter(g => cls.includes(outcomeOf(g))).length;
+        const ok = gs.filter(g => outcomeOf(g) === 'ok');
+        const counted = gs.filter(g => FAIL_WEIGHT[outcomeOf(g)] != null);
+        const rate = counted.length ? 1 - counted.reduce((x, g) => x + FAIL_WEIGHT[outcomeOf(g)], 0) / counted.length : null;
+        const ttft = median(ok.map(g => g.ttft));
+        const n = (label, v) => (v ? `${label} ${v}` : '');
+        return rowHtml({
+            name: esc(prettyKey(k)), value: rate == null ? '계산 안 함' : pct(rate), frac: rate, cls: rateCls(rate),
+            facts: [`생성 ${gs.length}번`, n('429', c('quota')), n('과부하·끊김', c('overload', 'network', 'cut')), n('빈 답장·무한 대기', c('empty', 'hang')),
+                n('차단', c('blocked')), n('내 키·설정 문제', c('config', 'limit')), n('기타', c('other')),
+                ok.length ? (ttft != null ? `첫 글자 ${fmtMs(ttft)}` : `응답 ${fmtMs(median(ok.map(g => g.ms)))}`) : ''],
+        });
+    });
+    const fails = day.filter(g => outcomeOf(g) !== 'ok' || g.sus || g.masked).slice(-8).reverse().map(g => {
+        const c = outcomeOf(g);
+        const cls = ['config', 'limit', 'blocked'].includes(c) ? 'sp-none' : c === 'quota' || c === 'ok' ? 'sp-bad' : 'sp-awful';
+        const label = c !== 'ok' ? CLASS_LABEL[c] || c : g.sus ? '망가져 보임' : CLASS_LABEL.masked;
+        const tries = g.relay?.tries ? `중계 ${g.relay.tries}번 시도` : g.relay?.rounds > 1 ? `중계 ${g.relay.rounds}번 돌림` : '';
+        const note = c === 'ok' ? (g.sus || (g.masked ? `${fmtMs(g.ttft ?? g.ms)} 걸림` : '')) : [g.err, tries].filter(Boolean).join(' / ');
+        return `<li><time>${clock(g.t)}</time><div><b class="${cls}">${esc(label)}</b>${note ? `<small>${esc(note)}</small>` : ''}</div></li>`;
+    });
+    return `<h4>연결별 답장이 온 비율, 최근 24시간</h4>${rows.length ? listHtml(rows) : emptyHtml('최근 24시간 생성 기록이 없어요.')}
+        <h4>최근 문제</h4>${fails.length ? `<ul class="sp-events">${fails.join('')}</ul>` : emptyHtml('최근 24시간 동안 문제가 없었어요.')}`;
+}
+
+/** 1.5.2: what the relay of this connection reported, and what the extension can't see through it. */
+function relayDashHtml(info, now) {
+    if (!info) return '';
+    const r = info.relay;
+    const h = info.health;
+    const name = `${esc(r.name)}${r.region ? ` (${esc(regionLabel(r.kind, r.region))}부터)` : ''}`;
+    const facts = !h ? [getSettings().relayHealth ? '아직 확인 전이에요. 핑 간격을 켜 두면 확인해요.' : '설정에서 중계 상태 확인이 꺼져 있어요.']
+        : !h.ok ? [esc(h.err || ''), `${fmtMin((now - h.t) / MIN)} 전 확인`]
+            : [h.app === 'dreamland' ? `구글 키 ${h.googleKeys ?? '-'}개${h.studioKeys ? ` + AI Studio ${h.studioKeys}개` : ''}` : '살아 있는지만 확인할 수 있는 중계예요',
+                h.regions?.length ? `지역 ${h.regions.length}곳` : '', h.colo ? `받은 곳 ${esc(h.colo)}` : '', `${fmtMin((now - h.t) / MIN)} 전 확인`];
+    return `<h4>중계</h4>${listHtml([rowHtml({ name, value: !h ? '모름' : h.ok ? '응답' : '무응답', cls: !h ? 'sp-none' : h.ok ? 'sp-great' : 'sp-awful', facts })])}
+        <p class="sp-note">실제로 어느 지역·키가 답했는지는 실리태번이 알려 주지 않아요. 평소보다 한참 늦게 온 답장은 중계가 뒤에서 다시 보낸 것으로 보고 조금 반영해요.</p>`;
 }
 
 function extDashHtml(key) {
-    const s = getSettings();
-    const relevant = nanoModelOf(key) || usesGoogle(key);
-    if (!relevant) return '';
-    let list = '';
-    const g = data.ext.google;
-    if (usesGoogle(key) && g?.incidents?.length) {
-        const now = Date.now();
-        list = `<ul class="sp-fails">${g.incidents.slice(0, 4).map(i => {
-            const on = !i.end || Date.parse(i.end) > now;
-            const when = new Date(i.begin).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-            return `<li><span class="sp-fail-tag ${on ? 'sp-f-overload' : 'sp-f-ok'}">${on ? '진행 중' : '끝남'}</span> ${esc(when)} ${esc(i.title)}${i.locs?.length ? ` <small>${esc(i.locs.slice(0, 5).join(', '))}${i.locs.length > 5 ? ' …' : ''}</small>` : ''}</li>`;
-        }).join('')}</ul>`;
-    }
-    return `<h4>외부 공개 상태 <span class="menu_button sp-ext-btn" title="NanoGPT 프로바이더 성공률 / Google Cloud 장애 공지를 지금 불러와요">지금 확인</span></h4>
-        <p class="sp-muted">${esc(extStatusText(key))}${s.extStatus ? '' : ' · 설정에서 "외부 공개 상태도 예측에 섞기"를 켜면 자동으로 불러와요'}</p>${list}`;
+    if (!nanoModelOf(key) && !usesGoogle(key)) return '';
+    const now = Date.now();
+    const list = !usesGoogle(key) ? [] : (data.ext.google?.incidents || []).slice(0, 4).map(i => {
+        const on = !i.end || Date.parse(i.end) > now;
+        const when = new Date(i.begin).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+        const locs = i.locs?.length ? `${i.locs.slice(0, 5).join(', ')}${i.locs.length > 5 ? ' 외' : ''}` : '';
+        return `<li><time>${on ? '진행 중' : '끝남'}</time><div><b class="${on ? 'sp-awful' : 'sp-none'}">${esc(i.title)}</b><small>${esc([when, locs].filter(Boolean).join(' / '))}</small></div></li>`;
+    });
+    return `<div class="sp-h"><h4>외부 공개 상태</h4><button type="button" class="sp-btn" data-act="ext"${extRunning ? ' disabled' : ''}>${extRunning ? '확인 중' : '지금 확인'}</button></div>
+        <p class="sp-note">${esc(extStatusText(key))}${getSettings().extStatus ? '' : '. 설정의 "외부 공개 상태도 예측에 섞기"를 켜면 자동으로 불러와요'}</p>${list.length ? `<ul class="sp-events">${list.join('')}</ul>` : ''}`;
 }
 
-function qualityNowHtml(p) {
-    const d = p.quality.dist;
-    const seg = QUALITY.map(q => `<span class="sp-q-${q}" style="flex:${Math.max(0.01, d[q])}">${d[q] >= 0.12 ? `${RATE[q].emoji} ${pct(d[q])}` : ''}</span>`).join('');
-    return `<div class="sp-qnow"><div class="sp-qbar sp-qbar-big">${seg}</div>
-        <small class="sp-muted">${p.quality.rated ? `답장이 왔을 때 질 예상 (평가·자동 감지 ${p.qualityEvents}건 바탕)` : '아직 평가가 없어 기본값이에요. 평가가 쌓이면 이 시간대 답장 질을 예측해요.'}</small></div>`;
+function linksTab(p, now, s, key) {
+    const probes = groupBy((data.probes || []).filter(x => now - x.t <= DAY), 'key').map(([k, ps]) => {
+        const last = ps.at(-1);
+        const ok = ps.filter(x => x.ok);
+        const r = ok.length / ps.length;
+        return rowHtml({
+            name: esc(prettyKey(k)), value: pct(r), frac: r, cls: rateCls(r),
+            facts: [`측정 ${ps.length}번`, ok.length ? `응답 ${fmtMs(median(ok.map(x => x.ms)))}` : '', last.via ? `${esc(last.via)} 프로필로 측정` : '',
+                last.ok ? '' : `마지막은 ${esc(CLASS_LABEL[last.cls] || '실패')}`, last.ok ? '' : esc(last.error)],
+        });
+    });
+    const pings = groupBy(data.pings.filter(x => now - x.t <= DAY), 'target').map(([name, ps]) => {
+        const last = ps.at(-1);
+        const r = ps.filter(x => x.ok).length / ps.length;
+        return rowHtml({ name: esc(name), value: last.ok ? '응답' : '무응답', frac: r, cls: last.ok ? rateCls(r) : 'sp-awful', facts: [`24시간 가동률 ${pct(r)}`, `지연 ${fmtMs(median(ps.filter(x => x.ok).map(x => x.ms)))}`] });
+    });
+    return `${extDashHtml(key)}${relayDashHtml(p.relay, now)}
+        <div class="sp-h"><h4>API 직접 측정, 최근 24시간</h4><button type="button" class="sp-btn" data-act="probe"${probeRunning ? ' disabled' : ''}>${probeRunning ? '측정 중' : '지금 측정'}</button></div>
+        ${probes.length ? listHtml(probes) : emptyHtml('측정 기록이 없어요. 방금 답장을 받았다면 자동 측정은 건너뛰어요.')}
+        <h4>핑, 최근 24시간</h4>${pings.length ? listHtml(pings) : emptyHtml('핑 기록이 없어요. 설정에서 핑 대상을 추가할 수 있어요.')}`;
+}
+
+/** 1.6.0 + 1.7.0: past predictions next to what happened, and which predictor did best on this connection. */
+function proofTab(p, now) {
+    let cal;
+    const pairs = calibrationPairs(data, now);
+    if (!getSettings().calibrate) cal = emptyHtml('설정에서 "지난 예측으로 스스로 보정"이 꺼져 있어요.');
+    else if (pairs.length < 5) cal = emptyHtml(`예측과 실제 결과를 비교하는 중이에요. 생성이 20번쯤 쌓이면 스스로 보정해요 (지금 ${pairs.length}번).`);
+    else {
+        const c = p.cal || fitCalibration(pairs);
+        const rows = c.bins.map(b => `<li class="sp-row"><div class="sp-row-top"><span class="sp-row-name">${Math.round(b.lo * 100)}~${Math.min(100, Math.round(b.hi * 100))}%라고 했을 때</span><b class="sp-row-val">실제 ${pct(b.real)}</b></div>
+            <div class="sp-track sp-vs"><i style="width:${Math.round(b.real * 100)}%"></i><u style="left:${Math.round(b.pred * 100)}%"></u></div><div class="sp-facts"><span>${b.n}번</span><span>예측 평균 ${pct(b.pred)}</span></div></li>`);
+        const state = c.n < 20 ? `비교한 기록이 ${c.n}번이라 아직 보정하지 않아요. 20번부터 시작해요.` : c.active ? '지난 결과에 맞춰 확률을 보정하고 있어요.' : '보정해도 더 정확해지지 않아서 그대로 써요.';
+        cal = `${listHtml(rows)}<p class="sp-note">세로 선이 예측, 막대가 실제예요. ${state}${c.brierRaw != null ? ` 틀린 정도는 ${c.brierRaw.toFixed(3)}${c.active ? `, 보정한 뒤 ${c.brierCal.toFixed(3)}` : ''}이에요 (0이 완벽, 0.25가 동전 던지기).` : ''}</p>`;
+    }
+    const b = p.blend;
+    const blend = !b || b.scored < 15 ? emptyHtml('기록이 15번 넘게 쌓이면 어떤 방식이 잘 맞는지 보여 드려요.')
+        : `${listHtml(Object.entries(b.w).sort((x, y) => y[1] - x[1]).map(([k, w]) => rowHtml({ name: esc(BLEND_LABEL[k]), value: pct(w), frac: w, cls: 'sp-accent', facts: [`틀린 정도 ${b.loss[k].toFixed(3)}`] })))}
+        <p class="sp-note">이 연결의 지난 기록 ${b.scored}번을 다시 맞혀 보고, 잘 맞힌 방식을 더 믿어요. 섞은 예측의 틀린 정도는 ${b.loss.mix.toFixed(3)}이에요.</p>`;
+    return `<h4>예측과 실제 결과</h4>${cal}<h4>예측 방식별 비중</h4>${blend}
+        <p class="sp-note">쌓인 기록: 생성 ${data.gens.length}개, 평가 ${data.ratings.length}개, API 측정 ${data.probes.length}개, 핑 ${data.pings.length}개</p>`;
+}
+
+function dashHtml(p) {
+    const s = getSettings();
+    const now = Date.now();
+    const key = connKey();
+    const f = p.forecast[dash.hour];
+    const v = verdictOf(p);
+    const head = f ? hourText(f) : v.head;
+    const sub = f ? dialNote(p) : esc(v.sub);
+    const verdict = (score) => { const l = labelFor(score); return ['종합', esc(l.text), l.cls]; };
+    const stats = f ? (f.reply == null ? [] : [['답장이 올 확률', pct(f.reply)], ['좋은 답장일 확률', pct(f.good)], verdict(f.score), ['비슷한 시간대 기록', `${Math.round(f.neff * 10) / 10}건 분량`]])
+        : [p.range && ['답장이 올 확률', `${Math.round(p.range.lo * 100)}~${Math.round(p.range.hi * 100)}%`], p.pGood != null && ['좋은 답장일 확률', pct(p.pGood)],
+            p.score != null && verdict(p.score), p.score != null && ['예측 신뢰도', p.confidence]];
+    const shown = dash.more ? p.reasons : p.reasons.slice(0, 3);
+    const body = { hours: hoursTab, quality: qualityTab, log: logTab, links: linksTab, proof: proofTab }[dash.tab](p, now, s, key);
+    return `<header class="sp-hero">
+            ${dialHtml(p)}
+            <div class="sp-say">
+                <div class="sp-verdict" aria-live="polite"><h3>${esc(head)}</h3>${sub ? `<p>${sub}</p>` : ''}</div>
+                <dl>${stats.filter(Boolean).map(([k, val, cls]) => `<div><dt>${k}</dt><dd class="${cls || ''}">${val}</dd></div>`).join('')}</dl>
+                <p class="sp-conn">${esc(prettyKey(key))}</p>
+            </div>
+        </header>
+        ${f ? '' : `<p class="sp-note sp-dialnote">${dialNote(p)}</p>`}
+        <section class="sp-ask"><h4>방금 답장 어땠어요?</h4><div class="sp-rates">${rateButtonsHtml(lastRatingCat())}</div></section>
+        <section><h4>이렇게 본 이유</h4><ul class="sp-reasons">${shown.map(r => `<li>${esc(r)}</li>`).join('')}</ul>
+            ${p.reasons.length > 3 ? `<button type="button" class="sp-btn" data-act="more">${dash.more ? '접기' : `${p.reasons.length - 3}개 더 보기`}</button>` : ''}</section>
+        <div class="sp-tabs" role="tablist">${Object.entries(DASH_TABS).map(([id, t]) => `<button type="button" role="tab" aria-selected="${dash.tab === id}" data-act="tab:${id}">${t}</button>`).join('')}</div>
+        <section class="sp-panel" role="tabpanel">${body}</section>`;
+}
+
+/** Repaints the open dashboard in place: same tab, same scroll, same focus. */
+function paintDash(p = dash.p) {
+    const root = document.getElementById('sp_dash');
+    if (!root || !p) return;
+    dash.p = p;
+    const a = root.contains(document.activeElement) ? document.activeElement : null;
+    const focus = a?.dataset.act ? `[data-act="${a.dataset.act}"]` : a?.dataset.focus ? `[data-focus="${a.dataset.focus}"]` : a?.dataset.cat ? `[data-cat="${a.dataset.cat}"]` : '';
+    const tabsX = root.querySelector('.sp-tabs')?.scrollLeft || 0;
+    root.innerHTML = dashHtml(p);
+    root.querySelector('.sp-tabs').scrollLeft = tabsX;
+    if (focus) root.querySelector(focus)?.focus({ preventScroll: true });
+}
+
+function onDashClick(e) {
+    const act = e.target instanceof Element ? e.target.closest('[data-act]')?.dataset.act : null;
+    if (!act) return;
+    const [what, arg] = act.split(':');
+    if (what === 'hour') dash.hour = Number(arg) === dash.hour ? -1 : Number(arg);
+    else if (what === 'cell') dash.cell = arg === dash.cell ? null : arg;
+    else if (what === 'tab') dash.tab = arg;
+    else if (what === 'more') dash.more = !dash.more;
+    else if (what === 'probe') runProbe({ manual: true });
+    else if (what === 'ext') runExternal({ manual: true });
+    paintDash();
+}
+
+function onDashKey(e) {
+    const step = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: 24, ArrowUp: -24 }[e.key];
+    const box = document.activeElement?.dataset.focus;
+    if (!step || !box) return;
+    e.preventDefault();
+    if (box === 'dial') dash.hour = clamp(dash.hour + Math.sign(step), -1, 23);
+    else {
+        const [d, h] = dash.cell ? dash.cell.split('-').map(Number) : [0, -1];
+        const n = clamp(d * 24 + h + step, 0, 167);
+        dash.cell = `${Math.floor(n / 24)}-${n % 24}`;
+    }
+    paintDash();
 }
 
 /**
@@ -2688,68 +2861,27 @@ function addWandMenuItem(tries = 0) {
     menu.appendChild(item);
 }
 
-/** 1.5.2: what the relay of this connection reported, and what the extension can't see through it. */
-function relayDashHtml(info, now) {
-    if (!info) return '';
-    const r = info.relay;
-    const h = info.health;
-    let line;
-    if (!h) line = getSettings().relayHealth ? '아직 중계 상태를 확인하지 않았어요. 핑 간격을 켜 두면 확인해요.' : '중계 상태 확인이 꺼져 있어요.';
-    else if (!h.ok) line = `<span class="sp-down">확인 안 됨</span> · ${esc(h.err || '')}`;
-    else if (h.app === 'dreamland') line = `<span class="sp-up">응답</span> · 구글 키 ${h.googleKeys ?? '-'}개${h.studioKeys ? ` + AI Studio ${h.studioKeys}개` : ''}${h.regions?.length ? ` · 지역 ${h.regions.length}곳` : ''}${h.colo ? ` · 받은 곳 ${esc(h.colo)}` : ''}`;
-    else line = '<span class="sp-up">응답</span> · 이 중계는 비밀번호 없이 상태를 알려주지 않아서 "살아 있는지"만 봐요';
-    const ago = h ? ` <small>(${fmtMin((now - h.t) / MIN)} 전)</small>` : '';
-    return `<h4>중계 · ${esc(r.name)}${r.region ? ` · ${esc(regionLabel(r.kind, r.region))}부터` : ''}</h4>
-        <p>${line}${ago}</p>
-        <p class="sp-muted">중계는 막히면 다른 키·지역으로 알아서 다시 보내요. 실리태번이 응답 헤더를 넘겨주지 않아서 실제로 어느 지역·키가 답했는지는 볼 수 없어요. 그래서 평소보다 한참 늦게 온 답장은 "가려진 실패"로 조금 반영하고, 중계가 모든 지역을 돌고도 실패하면 더 무겁게 반영해요.</p>`;
-}
-
 async function renderDashboard() {
-    const s = getSettings();
-    const now = Date.now();
-    const key = connKey();
-    const p = predict(data, s, key, now);
-    const html = `
-    <div class="sp-dash">
-        <h3>서버 상태 예측</h3>
-        <div class="sp-now ${p.label.cls}">
-            <div class="sp-now-score">${p.pReply == null ? '?' : Math.round(p.pReply * 100)}<small>%</small></div>
-            <div class="sp-now-text"><b>지금 보내면 답장이 올 확률</b>${p.range ? ` <span class="sp-range">(${Math.round(p.range.lo * 100)}~${Math.round(p.range.hi * 100)}%)</span>` : ''}
-                ${p.pGood == null ? '' : `<br>좋은 답장일 확률 <b>${pct(p.pGood)}</b>${p.mood && (p.mood.key !== 'good' || p.pGood >= 0.5) ? ` ${p.mood.emoji}` : ''}`}
-                ${p.score == null ? '' : `<br>종합 <b>${esc(p.label.text)}</b>${p.labelWhy ? ` — ${esc(p.labelWhy)}` : ''}`}
-                <br><small>신뢰도 ${p.confidence} · ${esc(prettyKey(key))}</small></div>
-        </div>
-        ${qualityNowHtml(p)}
-        <ul class="sp-reasons">${p.reasons.map(r => `<li>${esc(r)}</li>`).join('') || '<li>아직 데이터가 없어요. 몇 번 생성하면 바로 예측이 시작돼요.</li>'}</ul>
-        <div class="sp-section">방금 답장 평가하기 <div class="sp-rates">${rateButtonsHtml()}</div></div>
-        ${extDashHtml(key)}
-        ${relayDashHtml(p.relay, now)}
-        <h4>앞으로 24시간</h4>
-        ${forecastHtml(p)}
-        <h4>예측이 얼마나 맞았나</h4>
-        ${blendHtml(p)}
-        ${calibrationHtml(p, now)}
-        <h4>요일·시간별 답장 올 확률</h4>
-        ${heatmapHtml(now, s, key)}
-        <h4>내 평가 (연결별)</h4>
-        ${qualityTable(now)}
-        <h4>최근 24시간 생성</h4>
-        ${statsTable(now)}
-        ${recentFailures(now)}
-        <h4>API 직접 측정 (24시간) <span class="menu_button sp-probe-btn" title="작은 요청을 한 번 보내 응답 시간을 잽니다">지금 측정</span></h4>
-        ${probeTable(now)}
-        <h4>핑</h4>
-        ${pingTable(now)}
-        <p class="sp-muted">예측 근거 ${p.events}건 · 답장 질 근거 ${p.qualityEvents}건 · 평가 ${data.ratings.length}개 · 생성 기록 ${data.gens.length}개 · API 측정 ${data.probes.length}개 · 핑 ${data.pings.length}개</p>
-    </div>`;
+    syncTone();
+    dash = { tab: dash.tab, hour: -1, cell: null, more: false, p: predict(data, getSettings(), connKey(), Date.now()) };
+    const root = document.createElement('div');
+    root.id = 'sp_dash';
+    root.innerHTML = dashHtml(dash.p);
+    root.addEventListener('click', onDashClick);
+    root.addEventListener('keydown', onDashKey);
     const { Popup, POPUP_TYPE } = SillyTavern.getContext();
-    await new Popup(html, POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true, okButton: '닫기' }).show();
+    const popup = new Popup(root, POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true, okButton: '닫기' });
+    popup.dlg?.classList.add('sp-popup');
+    await popup.show();
 }
 
 // ---------------------------------------------------------------- settings panel
 
 function createSettingsUI() {
     const s = getSettings();
+    const tog = (id, label, help = '') => `<label class="sp-set" for="${id}"><span>${label}${help ? `<small>${help}</small>` : ''}</span><input id="${id}" type="checkbox" /></label>`;
+    const num = (id, label, min, max, step, help = '') => `<label class="sp-set" for="${id}"><span>${label}${help ? `<small>${help}</small>` : ''}</span><input id="${id}" class="text_pole" type="number" min="${min}" max="${max}" step="${step}" /></label>`;
+    const group = (title, body) => `<details class="sp-group"><summary>${title}</summary><div>${body}</div></details>`;
     const html = `
     <div id="sp_settings" class="extension_settings">
         <div class="inline-drawer">
@@ -2758,84 +2890,69 @@ function createSettingsUI() {
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">
-                <label class="checkbox_label"><input id="sp_enabled" type="checkbox" /><span>켜기</span></label>
-                <label class="checkbox_label"><input id="sp_badge_toggle" type="checkbox" /><span>화면에 상태 배지 표시</span></label>
-                <label for="sp_badge_pos">배지 위치</label>
-                <select id="sp_badge_pos" class="text_pole">
-                    <option value="top-right">오른쪽 위</option>
-                    <option value="top-left">왼쪽 위</option>
-                    <option value="bottom-right">오른쪽 아래</option>
-                    <option value="bottom-left">왼쪽 아래</option>
-                </select>
-                <small>배지가 눌리지 않거나 다른 버튼과 겹치면 위치를 바꿔 보세요. 마술봉(확장) 메뉴의 "서버 상태"로도 열 수 있어요.</small>
-                <label class="checkbox_label"><input id="sp_per_conn" type="checkbox" /><span>연결(모델)별로 따로 예측</span></label>
-                <small>Vertex AI 는 리전별, NanoGPT 는 프로바이더별로 따로 기록해요.</small>
-                <label class="checkbox_label"><input id="sp_pooling" type="checkbox" /><span>기록이 적은 연결은 비슷한 연결 기록도 참고</span></label>
-                <small>새 모델·새 중계처럼 기록이 거의 없을 때, 같은 모델의 다른 지역·같은 중계의 다른 모델·같은 계열 모델 기록을 비슷한 만큼만 빌려 와요. 이 연결 기록이 쌓일수록 빌려 오는 비중은 줄어요.</small>
-                <label class="checkbox_label"><input id="sp_calibrate" type="checkbox" /><span>지난 예측으로 스스로 보정</span></label>
-                <small>보내기 직전의 예측과 실제 결과를 같이 기록해 두고, 20번 넘게 쌓이면 늘 낙관적이거나 비관적이었던 만큼 확률을 바로잡아요. 바로잡아서 더 정확해질 때만 써요.</small>
-                <label class="checkbox_label"><input id="sp_blend" type="checkbox" /><span>잘 맞는 예측 방식을 골라 섞기</span></label>
-                <small>시간대, 요즘 평균, 방금 흐름, 직전 결과 등 여러 방식으로 지난 기록을 다시 맞혀 보고, 이 연결에서 잘 맞은 방식을 더 크게 반영해요.</small>
-                <label class="checkbox_label"><input id="sp_ttft_warn" type="checkbox" /><span>첫 글자가 평소보다 2배 넘게 느리면 미리 경고</span></label>
-                <small>서버에 요청이 밀리면 429·과부하가 나기 전에 첫 글자부터 느려지는 경우가 많아요. 이때 실패 가능성을 조금 올려 보여 줘요.</small>
-                <label class="checkbox_label"><input id="sp_mes_btn" type="checkbox" /><span>메시지마다 평가 단추(<i class="fa-solid fa-heart-pulse"></i>) 표시</span></label>
-                <small>AI 메시지의 연필 옆 단추를 누르면 그 답장을 💥 캐붕·고장 / 😐 노잼 / 🙂 그럭저럭 / 😊 좋음 으로 평가해요. 같은 답장을 다시 누르면 평가가 바뀌어요. "안 옴"은 배지를 눌러 대시보드에서 남겨요.</small>
-                <label class="checkbox_label"><input id="sp_auto_ask" type="checkbox" /><span>답장이 오면 평가 창 자동으로 띄우기</span></label>
-                <div id="sp_auto_ask_opts">
-                    <label for="sp_rate_int">자동 평가 창 간격(분)</label>
-                    <input id="sp_rate_int" class="text_pole" type="number" min="5" max="1440" step="5" />
-                    <label for="sp_rate_min">물어보기 전 최소 생성 횟수</label>
-                    <input id="sp_rate_min" class="text_pole" type="number" min="1" max="50" step="1" />
+                <button id="sp_open" type="button" class="sp-btn sp-main">대시보드 열기</button>
+                <div class="sp-pair">
+                    <button id="sp_rate_now" type="button" class="sp-btn">지금 평가</button>
+                    <button id="sp_probe_now" type="button" class="sp-btn">지금 측정</button>
                 </div>
-                <label for="sp_hang">무한 대기로 칠 시간(초)</label>
-                <input id="sp_hang" class="text_pole" type="number" min="5" max="600" step="5" />
-                <small>아무 글자도 안 온 채로 이만큼 기다리다 멈추면 "답장 안 옴"으로, 글자가 오다가 이만큼 멈춰 있어서 멈추면 "중간에 끊김"으로 기록해요. 평소에 더 오래 걸리는 모델은 평소의 2배까지 기다려 줘요.</small>
-                <label class="checkbox_label"><input id="sp_auto_broken" type="checkbox" /><span>망가진 답장 자동 감지 (반복, 깨진 글자, 다른 언어 섞임, 너무 짧게 끊김)</span></label>
-                <small>약한 단서로만 써요. 직접 평가가 있으면 평가가 우선이에요. 자동 감지된 답장에 직접 평가를 남기면, 자주 틀리는 감지 종류는 점점 덜 반영해요.</small>
-                <label for="sp_probe_int">API 직접 측정 간격(분, 0 = 끔)</label>
-                <input id="sp_probe_int" class="text_pole" type="number" min="0" max="1440" step="5" />
-                <label for="sp_probe_profile">측정에 쓸 연결</label>
-                <select id="sp_probe_profile" class="text_pole"></select>
-                <small>프로필을 고르면 그 프로필의 API·모델·키·프록시로, 아래 프롬프트만 보내요(프리셋·캐릭터·채팅은 안 들어감). 그 사이 실제 생성이 있었으면 측정을 건너뛰어요.</small>
-                <label class="checkbox_label"><input id="sp_probe_preset" type="checkbox" /><span>프로필에 묶인 프리셋 설정(온도 등)도 적용</span></label>
-                <label for="sp_probe_sys">측정용 시스템 프롬프트 (비우면 기본값)</label>
-                <textarea id="sp_probe_sys" class="text_pole" rows="2"></textarea>
-                <label for="sp_probe_user">측정용 유저 메시지 (비우면 기본값)</label>
-                <input id="sp_probe_user" class="text_pole" type="text" />
-                <label for="sp_probe_max">측정 최대 응답 토큰</label>
-                <input id="sp_probe_max" class="text_pole" type="number" min="1" max="4096" step="1" />
-                <small>추론(thinking) 모델은 토큰이 적으면 빈 답이 올 수 있어요. 측정에서는 빈 답도 "서버 응답함"으로 기록해요.</small>
-                <hr>
-                <label class="checkbox_label"><input id="sp_ext" type="checkbox" /><span>외부 공개 상태도 예측에 섞기 (NanoGPT 프로바이더 성공률 · Google Cloud 장애 공지)</span></label>
-                <small>키 없이 누구나 보는 공개 주소만 불러와요. NanoGPT는 그 모델을 쓰는 모든 사람의 시간별 성공률, Vertex AI는 Google이 공지한 Gemini·Vertex 장애예요. 못 불러와도 기존 예측은 그대로예요.</small>
-                <div id="sp_ext_opts">
-                    <label for="sp_ext_int">외부 상태 불러오는 간격(분)</label>
-                    <input id="sp_ext_int" class="text_pole" type="number" min="5" max="180" step="5" />
-                </div>
-                <label class="checkbox_label"><input id="sp_ext_proxy" type="checkbox" /><span>브라우저에서 막히면 실리태번 CORS 프록시로 다시 시도</span></label>
-                <small>⚠ 실리태번 <code>config.yaml</code>의 <code>enableCorsProxy: true</code>가 있어야 동작해요. 이 설정을 켜면 실리태번 서버가 아무 주소나 대신 불러 주는 통로가 열려요. 서버를 다른 사람과 같이 쓰거나 인터넷에 비밀번호 없이 열어 뒀다면 켜지 마세요.</small>
-                <div class="flex-container alignItemsCenter"><div id="sp_ext_now" class="menu_button menu_button_icon"><i class="fa-solid fa-globe"></i><span>지금 확인</span></div><small id="sp_ext_status"></small></div>
-                <label class="checkbox_label"><input id="sp_nano_limit" type="checkbox" /><span>NanoGPT 429가 오면 구독 한도 때문인지 확인</span></label>
-                <small>실리태번에는 NanoGPT 에러가 "Too Many Requests"로만 떠서 서버 탓인지 내 한도 탓인지 구분이 안 돼요. 켜 두면 429 직후 실리태번 서버에 잔액·구독 사용량을 물어봐서(실리태번의 "잔액 보기"와 같은 요청) 하루·주간 한도를 다 쓴 경우 "내 키 한도 초과"로 따로 기록해요.</small>
-                <hr>
-                <label for="sp_ping_int">핑 간격(분, 0 = 끔)</label>
-                <input id="sp_ping_int" class="text_pole" type="number" min="0" max="120" step="1" />
-                <label class="checkbox_label"><input id="sp_ping_st" type="checkbox" /><span>SillyTavern 서버 자체도 핑</span></label>
-                <label for="sp_targets">추가 핑 대상 (한 줄에 하나, <code>이름 | 주소</code>)</label>
-                <textarea id="sp_targets" class="text_pole" rows="3" placeholder="내 프록시 | https://example.com/"></textarea>
-                <small>API 키를 주소에 넣지 마세요. 핑은 "응답이 오는지"만 확인해요.</small>
-                <label class="checkbox_label"><input id="sp_relay_health" type="checkbox" /><span>중계(클라우드플레어 등)를 쓸 때 중계 상태도 확인</span></label>
-                <small>커스텀 주소가 DreamLand 같은 중계면 비밀번호 없이 열리는 <code>/health</code>만 불러와서 구글 키 수·돌리는 지역을 봐요. 중계 비밀번호는 보내지 않아요. 핑 간격마다, 그리고 중계를 바꿀 때 한 번 확인해요.</small>
-                <div class="flex-container">
-                    <div id="sp_open" class="menu_button menu_button_icon"><i class="fa-solid fa-heart-pulse"></i><span>대시보드</span></div>
-                    <div id="sp_rate_now" class="menu_button menu_button_icon"><i class="fa-solid fa-star"></i><span>지금 평가</span></div>
-                    <div id="sp_probe_now" class="menu_button menu_button_icon"><i class="fa-solid fa-satellite-dish"></i><span>지금 측정</span></div>
-                    <div id="sp_export" class="menu_button menu_button_icon"><i class="fa-solid fa-download"></i><span>내보내기</span></div>
-                    <div id="sp_import" class="menu_button menu_button_icon"><i class="fa-solid fa-upload"></i><span>가져오기</span></div>
-                    <div id="sp_reset" class="menu_button menu_button_icon redWarningBG"><i class="fa-solid fa-trash"></i><span>기록 초기화</span></div>
-                </div>
-                <input id="sp_import_file" type="file" accept=".json,application/json" hidden />
-                <small>슬래시 명령: <code>/pulse</code> (대시보드), <code>/pulse-rate 노잼</code> (안옴 · 캐붕 · 노잼 · 그럭저럭 · 좋음), <code>/pulse-probe</code> (지금 측정)</small>
+                ${tog('sp_enabled', '켜기')}
+                ${tog('sp_badge_toggle', '화면에 상태 배지 표시')}
+                <label class="sp-set" for="sp_badge_pos"><span>배지 위치<small>다른 버튼과 겹치면 바꿔 보세요. 마술봉 메뉴로도 열 수 있어요.</small></span>
+                    <select id="sp_badge_pos" class="text_pole">
+                        <option value="top-right">오른쪽 위</option>
+                        <option value="top-left">왼쪽 위</option>
+                        <option value="bottom-right">오른쪽 아래</option>
+                        <option value="bottom-left">왼쪽 아래</option>
+                    </select></label>
+                ${group('답장 평가', `
+                    ${tog('sp_mes_btn', '메시지마다 평가 단추 표시', 'AI 메시지의 연필 옆에 떠요. 다시 누르면 평가가 바뀌어요. "안 옴"은 대시보드에서 남겨요.')}
+                    ${tog('sp_auto_ask', '답장이 오면 평가 창 자동으로 띄우기')}
+                    <div id="sp_auto_ask_opts">
+                        ${num('sp_rate_int', '자동 평가 창 간격(분)', 5, 1440, 5)}
+                        ${num('sp_rate_min', '물어보기 전 최소 생성 횟수', 1, 50, 1)}
+                    </div>
+                    ${tog('sp_auto_broken', '망가진 답장 자동 감지', '반복, 깨진 글자, 다른 언어 섞임, 너무 짧게 끊김을 찾아요. 직접 남긴 평가가 있으면 평가가 우선이에요.')}`)}
+                ${group('예측 방식', `
+                    ${tog('sp_per_conn', '연결(모델)별로 따로 예측', 'Vertex AI는 리전별, NanoGPT는 프로바이더별로 따로 기록해요.')}
+                    ${tog('sp_pooling', '기록이 적은 연결은 비슷한 연결 기록도 참고', '같은 모델의 다른 지역이나 같은 중계의 기록을 비슷한 만큼만 빌려 와요. 이 연결 기록이 쌓이면 줄어요.')}
+                    ${tog('sp_blend', '잘 맞는 예측 방식을 골라 섞기', '여러 방식으로 지난 기록을 다시 맞혀 보고, 이 연결에서 잘 맞은 방식을 더 믿어요.')}
+                    ${tog('sp_calibrate', '지난 예측으로 스스로 보정', '예측과 실제 결과가 20번 넘게 쌓이면, 더 정확해질 때만 확률을 바로잡아요.')}
+                    ${tog('sp_ttft_warn', '첫 글자가 평소보다 2배 넘게 느리면 미리 경고', '서버에 요청이 밀린다는 신호라서 실패 가능성을 조금 올려요.')}
+                    ${num('sp_hang', '무한 대기로 칠 시간(초)', 5, 600, 5, '이만큼 기다리다 멈추면 "답장 안 옴"이나 "중간에 끊김"으로 기록해요. 원래 느린 모델은 평소의 2배까지 기다려요.')}`)}
+                ${group('API 직접 측정', `
+                    ${num('sp_probe_int', '측정 간격(분, 0 = 끔)', 0, 1440, 5, '진짜 요청을 보내서 재요. 유료 API면 요금이 나가요. 그 사이 답장을 받았으면 건너뛰어요.')}
+                    <label class="sp-field" for="sp_probe_profile">측정에 쓸 연결
+                        <select id="sp_probe_profile" class="text_pole"></select>
+                        <small>프로필의 API·모델·키로 아래 문장만 보내요. 프리셋, 캐릭터, 채팅은 안 들어가요. 결과는 지금 쓰는 연결의 기록으로 남으니 같은 서버의 프로필을 고르세요.</small></label>
+                    ${tog('sp_probe_preset', '프로필에 묶인 프리셋 설정(온도 등)도 적용')}
+                    <label class="sp-field" for="sp_probe_sys">시스템 프롬프트 (비우면 기본값)
+                        <textarea id="sp_probe_sys" class="text_pole" rows="2"></textarea></label>
+                    <label class="sp-field" for="sp_probe_user">유저 메시지 (비우면 기본값)
+                        <input id="sp_probe_user" class="text_pole" type="text" /></label>
+                    ${num('sp_probe_max', '최대 응답 토큰', 1, 4096, 1, '추론 모델은 빈 답이 올 수 있어요. 측정에서는 빈 답도 응답한 것으로 쳐요.')}`)}
+                ${group('외부 공개 상태', `
+                    ${tog('sp_ext', '외부 공개 상태도 예측에 섞기', 'NanoGPT 프로바이더 성공률과 Google Cloud 장애 공지를 키 없이 불러와요. 못 불러와도 예측은 그대로예요.')}
+                    <div id="sp_ext_opts">${num('sp_ext_int', '불러오는 간격(분)', 5, 180, 5)}</div>
+                    ${tog('sp_ext_proxy', '브라우저에서 막히면 실리태번 CORS 프록시로 다시 시도', '<code>config.yaml</code>의 <code>enableCorsProxy: true</code>가 필요해요. 이걸 켜면 실리태번 서버가 아무 주소나 대신 불러 주게 돼요. 서버를 여럿이 쓰거나 비밀번호 없이 열어 뒀다면 켜지 마세요.')}
+                    ${tog('sp_nano_limit', 'NanoGPT 429가 오면 내 구독 한도 때문인지 확인', '실리태번의 "잔액 보기"와 같은 요청을 보내요. 한도를 다 쓴 거면 서버 탓으로 치지 않아요.')}
+                    <button id="sp_ext_now" type="button" class="sp-btn">지금 확인</button>
+                    <small id="sp_ext_status"></small>`)}
+                ${group('핑과 중계', `
+                    ${num('sp_ping_int', '핑 간격(분, 0 = 끔)', 0, 120, 1)}
+                    ${tog('sp_ping_st', '실리태번 서버도 핑')}
+                    <label class="sp-field" for="sp_targets">추가 핑 대상 (한 줄에 하나, <code>이름 | 주소</code>)
+                        <textarea id="sp_targets" class="text_pole" rows="3" placeholder="내 프록시 | https://example.com/"></textarea>
+                        <small>주소에 API 키를 넣지 마세요. 응답이 오는지만 확인해요.</small></label>
+                    ${tog('sp_relay_health', '중계(클라우드플레어 등) 상태도 확인', '비밀번호 없이 열리는 <code>/health</code>만 불러와요. 중계 비밀번호는 보내지 않아요.')}`)}
+                ${group('기록 관리', `
+                    <p>기록은 이 브라우저에만 저장돼요. 다른 기기로 옮기거나 지우기 전에 내보내세요.</p>
+                    <div class="sp-pair">
+                        <button id="sp_export" type="button" class="sp-btn">내보내기</button>
+                        <button id="sp_import" type="button" class="sp-btn">가져오기</button>
+                    </div>
+                    <button id="sp_reset" type="button" class="sp-btn sp-danger">기록 초기화</button>
+                    <input id="sp_import_file" type="file" accept=".json,application/json" hidden />
+                    <p>슬래시 명령: <code>/pulse</code> 대시보드, <code>/pulse-rate 노잼</code> 평가(안옴, 캐붕, 노잼, 그럭저럭, 좋음), <code>/pulse-probe</code> 측정</p>`)}
             </div>
         </div>
     </div>`;
@@ -2915,16 +3032,18 @@ function createSettingsUI() {
         if (!file) return;
         try {
             const incoming = JSON.parse(await file.text());
+            if (!incoming || !['gens', 'ratings', 'probes', 'pings'].some(k => Array.isArray(incoming[k]))) throw new Error('Server Pulse 기록 파일이 아니에요');
             migrateRatings(incoming.ratings);
             if (Array.isArray(incoming.gens)) repairGens({ gens: incoming.gens, ratings: incoming.ratings || [], repaired170: incoming.repaired170 });
             for (const k of ['gens', 'pings', 'ratings', 'probes']) {
                 if (!Array.isArray(incoming[k])) continue;
                 const seen = new Set(data[k].map(x => `${x.t}|${x.key ?? x.target}`));
-                data[k].push(...incoming[k].filter(x => x && Number.isFinite(x.t) && !seen.has(`${x.t}|${x.key ?? x.target}`)));
+                data[k].push(...incoming[k].filter(x => x && Number.isFinite(x.t) && (k === 'pings' ? x.target : x.key) && (k !== 'ratings' || RATE[x.cat]) && !seen.has(`${x.t}|${x.key ?? x.target}`)));
                 data[k].sort((a, b) => a.t - b.t);
             }
             saveData();
             refreshBadge();
+            markRatedMessages();
             toastr.success('기록을 합쳤어요.');
         } catch (err) {
             toastr.error(`가져오기 실패: ${err.message}`);
@@ -2938,6 +3057,7 @@ function createSettingsUI() {
         data = { ...emptyData(), lastPromptAt: Date.now() };
         saveData();
         refreshBadge();
+        markRatedMessages();
         toastr.success('초기화했어요.');
     });
 }
@@ -3005,8 +3125,11 @@ function registerCommands() {
  */
 export async function onClean() {
     const { extensionSettings } = SillyTavern.getContext();
+    cleaned = true;
+    clearTimeout(saveTimer);
     delete extensionSettings[MODULE];
     try {
+        localStorage.removeItem(LOST_KEY);
         await SillyTavern.libs.localforage.removeItem(STORE_KEY);
     } catch (err) {
         console.warn(LOG, 'clean failed', err);
@@ -3047,7 +3170,7 @@ if (globalThis.SillyTavern?.getContext) {
                 if (ev) eventSource.on(ev, () => setTimeout(installMesButtons, 50));
             }
             for (const ev of [event_types.MAIN_API_CHANGED, event_types.CHATCOMPLETION_MODEL_CHANGED, event_types.CHATCOMPLETION_SOURCE_CHANGED, event_types.CONNECTION_PROFILE_LOADED, event_types.SETTINGS_UPDATED]) {
-                if (ev) eventSource.on(ev, () => setTimeout(refreshBadge, 200));
+                if (ev) eventSource.on(ev, () => queueBadge());
             }
             // A different model or provider: fetch its public status soon (at most once a minute)
             let lastExtKey = connKey();
@@ -3098,14 +3221,6 @@ if (globalThis.SillyTavern?.getContext) {
                 if (el?.closest('.sp-mes-x')) {
                     e.stopPropagation();
                     closeMesBars();
-                    return;
-                }
-                if (e.target instanceof Element && e.target.closest('.sp-probe-btn')) {
-                    runProbe({ manual: true });
-                    return;
-                }
-                if (e.target instanceof Element && e.target.closest('.sp-ext-btn')) {
-                    runExternal({ manual: true });
                     return;
                 }
                 const btn = e.target instanceof Element ? e.target.closest('.sp-rate-btn') : null;
